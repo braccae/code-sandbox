@@ -9,7 +9,7 @@ All administrative operations run as the `sandbox` user (or root only when insta
 Generates a 256-bit cryptographically random base64url token and writes it with mode `0600`:
 
 ```sh
-sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/state/origin-bearer.token
+sudo -u sandbox /usr/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/state/origin-bearer.token
 ```
 
 ### Validate Configuration
@@ -17,7 +17,7 @@ sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp token-gen --out /var/lib/sa
 Verifies JSON schema (rejecting unknown fields), loopback bind address, non-overlapping directories, profile definitions, and token file permissions/length:
 
 ```sh
-sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp validate-config --config /etc/sandbox-mcp/config.json
+sudo -u sandbox /usr/bin/sandbox-mcp validate-config --config /etc/sandbox-mcp/config.json
 ```
 
 ### Export a Workspace
@@ -25,7 +25,7 @@ sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp validate-config --config /e
 Exports `<workspaces_dir>/<name>/work` into a `.tar.gz` archive using `os.Root` (symlinks are skipped):
 
 ```sh
-sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp workspace-export \
+sudo -u sandbox /usr/bin/sandbox-mcp workspace-export \
   --config /etc/sandbox-mcp/config.json \
   --workspace my-project \
   --out /tmp/my-project.tar.gz
@@ -36,7 +36,7 @@ sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp workspace-export \
 Imports a `.tar.gz` archive into `<workspaces_dir>/<name>/work`, creating the workspace if it does not already exist. Path traversal entries (`..`, absolute paths) and non-regular entries (symlinks, hardlinks, device nodes) are rejected:
 
 ```sh
-sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp workspace-import \
+sudo -u sandbox /usr/bin/sandbox-mcp workspace-import \
   --config /etc/sandbox-mcp/config.json \
   --workspace my-project \
   --profile default \

@@ -1,0 +1,82 @@
+name: Code Sandbox bootc image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Containerfile"
+      - "cmd/**"
+      - "internal/**"
+      - "go.mod"
+      - "go.sum"
+      - "deploy/**"
+      - ".github/workflows/container.yml"
+  pull_request:
+    paths:
+      - "Containerfile"
+      - "cmd/**"
+      - "internal/**"
+      - "go.mod"
+      - "go.sum"
+      - "deploy/**"
+      - ".github/workflows/container.yml"
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: code-sandbox
+  BASE_IMAGE: ghcr.io/braccae/alma:dx
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Login to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: redhat-actions/podman-login@50c2d9a331bb67c8fdab99b86455fad05e2e3252 # v2.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image
+        id: build
+        uses: redhat-actions/buildah-build@fe349219661724c38ee6c7c550cf888f5516b32e # v2
+        with:
+          context: .
+          containerfiles: ./Containerfile
+          image: ${{ env.IMAGE_NAME }}
+          tags: latest
+          extra-args: --build-arg BASE_IMAGE=${{ env.BASE_IMAGE }}
+
+      - name: Push to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        id: push
+        uses: redhat-actions/push-to-registry@8574edeb4472e7345a0730cd12948183718000d3 # v2
+        with:
+          image: ${{ steps.build.outputs.image }}
+          tags: latest
+          registry: ${{ env.REGISTRY }}/${{ github.repository_owner }}
+
+      - name: Report image
+        if: github.event_name != 'pull_request'
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:latest
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "### Published \`${IMAGE}\`"
+            echo ""
+            echo "Digest: \`${DIGEST}\`"
+            echo ""
+            echo "Switch a VM with:"
+            echo '```sh'
+            echo "sudo bootc switch ${IMAGE} && sudo systemctl reboot"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"

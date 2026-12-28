@@ -48,39 +48,40 @@ make test
 
 The static binary is written to `bin/sandbox-mcp`.
 
-## Installation Summary (Linux VM)
+## Bootc Image Deployment
 
-1. Create the unprivileged `sandbox` user and directories. `/usr` is read-only
-   on bootc, so the binary lives under the writable state tree:
-   ```sh
-   sudo useradd --system --home-dir /var/lib/sandbox-mcp/home --no-create-home --shell /usr/sbin/nologin sandbox
-   sudo install -d -o root -g root -m 0755 /var/lib/sandbox-mcp /var/lib/sandbox-mcp/bin
-   sudo install -d -o sandbox -g sandbox -m 0700 /var/lib/sandbox-mcp/home /var/lib/sandbox-mcp/run /var/lib/sandbox-mcp/state /var/lib/sandbox-mcp/workspaces /var/cache/sandbox-mcp
-   sudo install -d -o root -g sandbox -m 0750 /etc/sandbox-mcp
-   ```
-2. Install the static binary, example config, and systemd unit. On SELinux
-   hosts, label the binary `bin_t` so systemd can execute it:
-   ```sh
-   sudo install -m 0755 bin/sandbox-mcp /var/lib/sandbox-mcp/bin/sandbox-mcp
-   sudo chcon -t bin_t /var/lib/sandbox-mcp/bin/sandbox-mcp   # SELinux hosts
-   sudo install -o root -g sandbox -m 0640 deploy/config.example.json /etc/sandbox-mcp/config.json
-   sudo install -m 0644 deploy/systemd/sandbox-mcp.service /etc/systemd/system/sandbox-mcp.service
-   ```
-   The unit deliberately does **not** set `ProtectKernelTunables=yes`:
-   that hardening option prevents bubblewrap from mounting its fresh procfs.
-   It also leaves `NoNewPrivileges` unset so rootless Podman's setuid
-   `newuidmap`/`newgidmap` helpers work; bubblewrap applies no-new-privileges
-   to each sandboxed command itself.
-3. Generate the high-entropy origin bearer token as `sandbox`:
-   ```sh
-   sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/state/origin-bearer.token
-   sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp validate-config --config /etc/sandbox-mcp/config.json
-   ```
-4. Enable and start the service:
-   ```sh
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now sandbox-mcp.service
-   ```
+`Containerfile` layers `sandbox-mcp` onto `ghcr.io/braccae/alma:dx` and publishes
+`ghcr.io/braccae/code-sandbox:latest` via GitHub Actions. The image places the
+binary in immutable `/usr/bin`, installs and enables the systemd unit, and adds
+sysusers/tmpfiles definitions for the `sandbox` account and writable state/cache
+directories. The origin bearer token is generated on first start if absent; it
+is never baked into the image.
+
+```sh
+sudo bootc switch ghcr.io/braccae/code-sandbox:latest
+sudo systemctl reboot
+```
+
+Runtime state remains under `/var/lib/sandbox-mcp` and `/var/cache/sandbox-mcp`
+across image upgrades and rollbacks. The cloudflared connector is intentionally
+separate: it stays a rootless Podman Quadlet under the `cloudflared` user so it
+can update independently of the OS (see the Cloudflare runbook).
+
+For a fresh VM, provision `/etc/subuid` and `/etc/subgid` for `sandbox` before
+using a Podman profile, and pre-pull the pinned container image as `sandbox`.
+
+### Manual / Development Install
+
+The unit expects the binary at `/usr/bin/sandbox-mcp`. For a non-image install,
+create the `sandbox` user and the directories from
+`deploy/tmpfiles/sandbox-mcp.conf`, install the binary there (or override
+`ExecStart` to the binary path), install `deploy/config.example.json` as
+`/etc/sandbox-mcp/config.json` (mode 0640) and the unit under
+`/etc/systemd/system/`, then run `systemctl daemon-reload && systemctl enable
+--now sandbox-mcp.service`. The unit deliberately does **not** set
+`ProtectKernelTunables=yes` (it breaks bwrap's procfs mount) or
+`NoNewPrivileges=yes` (it breaks rootless Podman's setuid UID-mapping helpers);
+bubblewrap applies no-new-privileges to each sandboxed command itself.
 
 ## Documentation
 

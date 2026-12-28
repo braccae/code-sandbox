@@ -39,6 +39,9 @@ Bubblewrap job / os.Root workspace tool
 The tunnel is a remotely-managed Cloudflare Tunnel. Create it in Zero Trust, add a public hostname (for example `sandbox-mcp-origin.example.com`) with service URL `http://127.0.0.1:8787`, and copy the tunnel token into a rootless Podman secret. The connector runs `docker.io/cloudflare/cloudflared:latest` with `Network=host`, which lets it reach the loopback-only MCP service from rootless Podman.
 
 ```sh
+# Run from a directory readable by cloudflared; sudo -u retains the cwd.
+cd /tmp
+
 # One-time host/user setup
 sudo useradd --system --home-dir /var/lib/cloudflared --create-home --shell /usr/sbin/nologin cloudflared
 sudo usermod --add-subuids 300000-365535 --add-subgids 300000-365535 cloudflared
@@ -108,7 +111,7 @@ Cloudflare MCP Portal enforces a **60-second upstream timeout** on individual to
 
 1. Generate a new token into a temporary file owned by `sandbox` (`0600`), then atomically move it over `origin-bearer.token`:
    ```sh
-   sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/state/origin-bearer.token.new
+   sudo -u sandbox /usr/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/state/origin-bearer.token.new
    sudo -u sandbox mv /var/lib/sandbox-mcp/state/origin-bearer.token.new /var/lib/sandbox-mcp/state/origin-bearer.token
    ```
 2. Update the `Authorization: Bearer ...` custom header in Cloudflare MCP Portal.

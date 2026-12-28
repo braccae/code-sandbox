@@ -7,7 +7,10 @@ Wants=network-online.target
 Type=simple
 User=sandbox
 Group=sandbox
-ExecStart=/var/lib/sandbox-mcp/bin/sandbox-mcp serve --config /etc/sandbox-mcp/config.json
+# Executed from the bootc image at /usr/bin/sandbox-mcp. Manual installs that
+# keep the binary under /var/lib/sandbox-mcp/bin must override this path.
+ExecStartPre=/bin/sh -c 'test -s /var/lib/sandbox-mcp/state/origin-bearer.token || /usr/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/state/origin-bearer.token'
+ExecStart=/usr/bin/sandbox-mcp serve --config /etc/sandbox-mcp/config.json
 Restart=on-failure
 RestartSec=3
 
