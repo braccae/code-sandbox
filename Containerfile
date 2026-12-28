@@ -20,7 +20,9 @@ ARG YAMLLINT_VERSION=1.38.0
 ARG GOPLS_VERSION=v0.25.0
 ARG ACTIONLINT_VERSION=v1.7.12
 ARG STATICCHECK_VERSION=v0.8.2
-ARG TYPESCRIPT_VERSION=7.1.2
+# TypeScript 6.x is the last JS tsserver line understood by typescript-language-server 6.x;
+# TS 7 replaced tsserver with the native Go port and has no lib/tsserver.js.
+ARG TYPESCRIPT_VERSION=6.0.3
 ARG TYPESCRIPT_LS_VERSION=6.1.0
 ARG ESLINT_VERSION=10.17.0
 ARG PRETTIER_VERSION=3.10.3
@@ -77,6 +79,9 @@ RUN set -eux; \
         "@ast-grep/cli@${AST_GREP_VERSION}" \
         "tree-sitter-cli@${TREE_SITTER_VERSION}"; \
     rm -f /usr/local/bin/sg; \
+    mkdir -p /usr/local/lib/node_modules/typescript-language-server/node_modules; \
+    ln -sfn /usr/local/lib/node_modules/typescript \
+        /usr/local/lib/node_modules/typescript-language-server/node_modules/typescript; \
     rm -rf /tmp/npm-home /tmp/npm-cache; \
     rm -rf /root/.npm 2>/dev/null || true
 
