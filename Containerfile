@@ -60,7 +60,7 @@ RUN mkdir -p /var/lib/nix/var/nix/daemon-socket /var/lib/nix/var/nix/builds && \
 # Go toolchain + language servers/linters. Go is intentionally baked so Go
 # projects can build, test, and use gopls without package installs on the host.
 RUN --mount=type=cache,target=/var/cache/dnf \
-    dnf install -y --setopt=install_weak_deps=False golang shellcheck gh && \
+    dnf install -y --setopt=install_weak_deps=False golang shellcheck && \
     dnf clean all
 ENV GOBIN=/usr/local/bin GOPATH=/tmp/go GOCACHE=/tmp/go-cache GOTOOLCHAIN=local
 RUN --mount=type=cache,target=/tmp/go/pkg/mod \

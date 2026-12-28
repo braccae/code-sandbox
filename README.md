@@ -84,7 +84,7 @@ The image carries toolchains for agents and remote IDE sessions:
 - **Language servers:** basedpyright, typescript-language-server, bash-language-server, yaml-language-server, vscode-json-language-server (plus CSS/HTML/Markdown servers from vscode-langservers-extracted), gopls (configure as the `go` LSP override), and ruff.
 - **Linters/formatters:** ruff, basedpyright, eslint, prettier, biome, shellcheck, yamllint, markdownlint-cli2, actionlint, staticcheck.
 - **Structural tools:** tree-sitter CLI and ast-grep (`ast-grep`; its `sg` shim is deliberately removed so it does not shadow shadow-utils `sg`).
-- **Toolchains:** Go 1.27, GitHub CLI (`gh`), and the existing uv/Python, Node/pnpm, and git toolchains.
+- **Toolchains:** Go 1.27, GitHub CLI (`gh`, inherited from `alma:dx`), and the existing uv/Python, Node/pnpm, and git toolchains.
 - **Nix:** `nix.mount` and `nix-daemon.socket` are enabled by default; `/nix` is a persistent bind mount from `/var/lib/nix`, shared read-write with sandbox jobs via `rw_system_paths`, with `/etc/nix` read-only. Nix profiles live in each workspace's HOME, while downloaded store paths are shared through the daemon.
 
 Enable the MCP LSP tools in `/etc/sandbox-mcp/config.json` with `"lsp": {"enabled": true, ...}`. They are read-only semantic helpers alongside `run_command` for linters/formatters.
