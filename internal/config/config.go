@@ -89,6 +89,7 @@ type Config struct {
 	PodmanPath                 string                    `json:"podman_path,omitempty"`
 	EnablePodman               bool                      `json:"enable_podman,omitempty"`
 	ROSystemPaths              []string                  `json:"ro_system_paths,omitempty"`
+	RWSystemPaths              []string                  `json:"rw_system_paths,omitempty"`
 	ROEtcFiles                 []string                  `json:"ro_etc_files,omitempty"`
 	SharedCaches               map[string]SharedCacheCfg `json:"shared_caches,omitempty"`
 	DefaultProfile             string                    `json:"default_profile"`
@@ -384,6 +385,27 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 			return nil
 		}); err != nil {
 			return fmt.Errorf("ro_system_paths: %w", err)
+		}
+	}
+
+	// Admin-selected host paths exposed read-write to sandbox commands (for
+	// example the shared Nix store at /nix). They are never allowed to overlap
+	// service state/secrets, workspaces, caches, or the read-only system binds.
+	for _, p := range c.RWSystemPaths {
+		if err := validateROBindPath(p, func(clean string) error {
+			for _, prot := range protectedPaths {
+				if prot.path != "" && pathsOverlap(clean, prot.path) {
+					return fmt.Errorf("bind path %q overlaps %s %q", clean, prot.name, prot.path)
+				}
+			}
+			for _, ro := range append(append([]string{}, c.ROSystemPaths...), c.ROEtcFiles...) {
+				if ro != "" && pathsOverlap(clean, filepath.Clean(ro)) {
+					return fmt.Errorf("read-write bind path %q overlaps read-only path %q", clean, ro)
+				}
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("rw_system_paths: %w", err)
 		}
 	}
 

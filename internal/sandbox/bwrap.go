@@ -175,6 +175,22 @@ func buildBwrapCommand(cfg *config.Config, ws *workspace.Metadata, prof config.P
 		addRO(p)
 	}
 
+	// Admin-selected read-write host paths (for example /nix for the shared
+	// Nix store and daemon socket). Missing paths are skipped so the same
+	// profile config works on hosts that do not ship the feature.
+	seenRW := make(map[string]bool)
+	for _, p := range cfg.RWSystemPaths {
+		clean := filepath.Clean(p)
+		if seenRW[clean] || clean == "" || clean == "/" {
+			continue
+		}
+		if _, err := os.Lstat(clean); err != nil {
+			continue
+		}
+		seenRW[clean] = true
+		args = append(args, "--bind", clean, clean)
+	}
+
 	// Bind per-workspace directories RW: workspace root, runtime HOME, runtime TMP.
 	args = append(args,
 		"--bind", ws.WorkDir, "/workspace",

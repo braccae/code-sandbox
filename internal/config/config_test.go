@@ -56,6 +56,26 @@ func TestConfigValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("allows shared Nix rw path but rejects state and ro overlaps", func(t *testing.T) {
+		cfg := validBaseConfig(tmp)
+		cfg.RWSystemPaths = []string{"/nix"}
+		if err := cfg.ApplyDefaultsAndValidate(); err != nil {
+			t.Fatalf("expected /nix to be allowed: %v", err)
+		}
+
+		cfg2 := validBaseConfig(tmp)
+		cfg2.RWSystemPaths = []string{cfg2.StateDir}
+		if err := cfg2.ApplyDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "overlaps state_dir") {
+			t.Fatalf("expected rw path state overlap error, got %v", err)
+		}
+
+		cfg3 := validBaseConfig(tmp)
+		cfg3.RWSystemPaths = []string{"/usr"}
+		if err := cfg3.ApplyDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "read-only path") {
+			t.Fatalf("expected rw path read-only overlap error, got %v", err)
+		}
+	})
+
 	t.Run("rejects token inside workspaces", func(t *testing.T) {
 		cfg := validBaseConfig(tmp)
 		cfg.TokenFile = filepath.Join(cfg.WorkspacesDir, "token")

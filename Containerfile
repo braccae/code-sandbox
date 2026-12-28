@@ -47,6 +47,15 @@ COPY deploy/config.example.json /etc/sandbox-mcp/config.json
 RUN chmod 0644 /usr/lib/systemd/system/sandbox-mcp.service /etc/sandbox-mcp/config.json && \
     systemctl enable sandbox-mcp.service
 
+# --- Nix store enabled by default --------------------------------------------
+# The dx base ships Nix with nix.mount/nix-daemon.socket disabled. Seed the
+# persistent daemon directories and enable both so /nix is a writable persistent
+# bind mount from /var/lib/nix on every code-sandbox host; per-workspace Nix
+# profiles live in each workspace's private HOME while the store is shared.
+RUN mkdir -p /var/lib/nix/var/nix/daemon-socket /var/lib/nix/var/nix/builds && \
+    chmod 0755 /var/lib/nix/var/nix/daemon-socket /var/lib/nix/var/nix/builds && \
+    systemctl enable nix.mount nix-daemon.socket
+
 # --- Language tooling baked for agents and remote IDE clients ----------------
 # Go toolchain + language servers/linters. Go is intentionally baked so Go
 # projects can build, test, and use gopls without package installs on the host.

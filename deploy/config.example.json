@@ -40,7 +40,9 @@
     "/lib64",
     "/opt"
   ],
+  "rw_system_paths": ["/nix"],
   "ro_etc_files": [
+    "/etc/nix",
     "/etc/resolv.conf",
     "/etc/hosts",
     "/etc/nsswitch.conf",

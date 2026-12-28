@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -80,6 +81,57 @@ func TestSandboxBuildAndFailClosed(t *testing.T) {
 	}
 	if slices.Contains(spec.Args, "--unshare-net") {
 		t.Fatalf("bwrap must inherit host network, found --unshare-net")
+	}
+}
+
+func TestBwrapSharedRWPath(t *testing.T) {
+	tmp := t.TempDir()
+	shared := filepath.Join(tmp, "nix")
+	if err := os.MkdirAll(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		ListenAddr:     "127.0.0.1:8787",
+		TokenFile:      filepath.Join(tmp, "state", "token"),
+		StateDir:       filepath.Join(tmp, "state"),
+		WorkspacesDir:  filepath.Join(tmp, "workspaces"),
+		CacheDir:       filepath.Join(tmp, "cache"),
+		BwrapPath:      "/bin/true",
+		RWSystemPaths:  []string{shared, filepath.Join(tmp, "missing-rw")},
+		DefaultProfile: "default",
+		Profiles: map[string]config.ProfileConfig{
+			"default": {Runtime: config.RuntimeHost},
+		},
+	}
+	if err := cfg.ApplyDefaultsAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	ws := &workspace.Metadata{
+		Name:    "ws1",
+		Profile: "default",
+		WorkDir: filepath.Join(cfg.WorkspacesDir, "ws1", "work"),
+		HomeDir: filepath.Join(cfg.WorkspacesDir, "ws1", "home"),
+		TmpDir:  filepath.Join(cfg.WorkspacesDir, "ws1", "tmp"),
+	}
+	spec, err := BuildCommand(cfg, ws, cfg.Profiles["default"], CommandRequest{Command: "true"})
+	if err != nil {
+		t.Fatalf("BuildCommand: %v", err)
+	}
+	idx := slices.Index(spec.Args, "--bind")
+	if idx < 0 || idx+2 >= len(spec.Args) || spec.Args[idx+1] != shared || spec.Args[idx+2] != shared {
+		t.Fatalf("expected RW bind for %q, args=%v", shared, spec.Args)
+	}
+	for i := 0; i+2 < len(spec.Args); i++ {
+		if spec.Args[i] == "--bind" && spec.Args[i+1] == filepath.Join(tmp, "missing-rw") {
+			t.Fatalf("missing rw path must not be bound: %v", spec.Args)
+		}
+	}
+	if slices.Contains(spec.Args, "--ro-bind") {
+		for i := 0; i+2 < len(spec.Args); i++ {
+			if spec.Args[i] == "--ro-bind" && spec.Args[i+1] == shared {
+				t.Fatalf("rw path must not be read-only bound: %v", spec.Args)
+			}
+		}
 	}
 }
 

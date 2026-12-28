@@ -52,6 +52,7 @@ Profiles are defined solely by the administrator in `config.json` under `profile
 - `path_env`: `PATH` exposed inside the sandbox.
 - `extra_ro_paths`: additional host read-only toolchain directories (must not overlap `state_dir` or `token_file`).
 - `shared_caches`: subset of top-level `shared_caches` keys (e.g. `["uv", "pnpm"]`) to mount RW.
+- `rw_system_paths` (top-level admin setting): host paths exposed read-write to every host-runtime bwrap job. The example config includes `/nix` so Nix can install into the shared store and use the daemon socket; `/etc/nix` is in `ro_etc_files`. These paths are rejected if they overlap service state/secrets, workspaces, caches, or any read-only bind.
 - `default_job_timeout_seconds`, `max_job_timeout_seconds`, `max_output_bytes`, `max_concurrent_jobs`.
 - `limits`: per-job `cpu_time_seconds`, `max_file_size_mb`, `max_open_files`, `max_processes`, and optional `memory_mb`.
 
