@@ -15,15 +15,17 @@ RestartSec=3
 KillMode=process
 
 # Hardening compatible with unprivileged bubblewrap (user/pid/mnt namespaces).
-# NOTE: NoNewPrivileges=yes is intentionally compatible with unprivileged userns bwrap,
-# whereas RestrictNamespaces=yes would block bwrap and must NOT be enabled.
-NoNewPrivileges=yes
+# NOTES:
+# - Do NOT set RestrictNamespaces=yes: it blocks bwrap.
+# - Do NOT set NoNewPrivileges=yes: it blocks rootless Podman's setuid
+#   newuidmap/newgidmap helpers. bwrap applies no-new-privileges itself to
+#   every sandboxed command.
+# - Do NOT set ProtectKernelTunables=yes: it prevents bwrap from mounting its
+#   fresh procfs (EPERM).
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/sandbox-mcp /var/cache/sandbox-mcp
-# ProtectKernelTunables=yes must stay off: it makes the existing /proc mount
-# unsuitable as a base for bwrap's fresh procfs, so bwrap fails with EPERM.
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 LockPersonality=yes
@@ -31,8 +33,11 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 UMask=0077
 
-# Ensure the service has a clean minimal environment.
+# Clean minimal environment with writable, non-home runtime/storage dirs so
+# rootless Podman works under ProtectHome=yes and the service's mount sandbox.
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=HOME=/var/lib/sandbox-mcp/home
+Environment=XDG_RUNTIME_DIR=/var/lib/sandbox-mcp/run
 
 [Install]
 WantedBy=multi-user.target

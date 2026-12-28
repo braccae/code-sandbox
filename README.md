@@ -53,9 +53,9 @@ The static binary is written to `bin/sandbox-mcp`.
 1. Create the unprivileged `sandbox` user and directories. `/usr` is read-only
    on bootc, so the binary lives under the writable state tree:
    ```sh
-   sudo useradd --system --home-dir /var/lib/sandbox-mcp --no-create-home --shell /usr/sbin/nologin sandbox
+   sudo useradd --system --home-dir /var/lib/sandbox-mcp/home --no-create-home --shell /usr/sbin/nologin sandbox
    sudo install -d -o root -g root -m 0755 /var/lib/sandbox-mcp /var/lib/sandbox-mcp/bin
-   sudo install -d -o sandbox -g sandbox -m 0700 /var/lib/sandbox-mcp/state /var/lib/sandbox-mcp/workspaces /var/cache/sandbox-mcp
+   sudo install -d -o sandbox -g sandbox -m 0700 /var/lib/sandbox-mcp/home /var/lib/sandbox-mcp/run /var/lib/sandbox-mcp/state /var/lib/sandbox-mcp/workspaces /var/cache/sandbox-mcp
    sudo install -d -o root -g sandbox -m 0750 /etc/sandbox-mcp
    ```
 2. Install the static binary, example config, and systemd unit. On SELinux
@@ -68,6 +68,9 @@ The static binary is written to `bin/sandbox-mcp`.
    ```
    The unit deliberately does **not** set `ProtectKernelTunables=yes`:
    that hardening option prevents bubblewrap from mounting its fresh procfs.
+   It also leaves `NoNewPrivileges` unset so rootless Podman's setuid
+   `newuidmap`/`newgidmap` helpers work; bubblewrap applies no-new-privileges
+   to each sandboxed command itself.
 3. Generate the high-entropy origin bearer token as `sandbox`:
    ```sh
    sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/state/origin-bearer.token

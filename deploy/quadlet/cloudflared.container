@@ -1,0 +1,26 @@
+# Rootless Podman Quadlet for the sandbox-mcp Cloudflare Tunnel connector.
+# Install as root-owned 0644 at:
+#   /etc/containers/systemd/users/<cloudflared-uid>/cloudflared.container
+# The tunnel token is supplied as the rootless Podman secret
+# `cloudflared_tunnel_token` (created as the cloudflared user) and exposed as
+# TUNNEL_TOKEN. Do not put the token in this file.
+[Unit]
+Description=Cloudflare Tunnel connector for sandbox-mcp
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=docker.io/cloudflare/cloudflared:latest
+AutoUpdate=registry
+# Rootless Podman uses the host network namespace here so cloudflared can
+# reach sandbox-mcp on 127.0.0.1:8787 without exposing the MCP port.
+Network=host
+Exec=tunnel --no-autoupdate run
+Secret=cloudflared_tunnel_token,type=env,target=TUNNEL_TOKEN
+
+[Service]
+Restart=always
+TimeoutSec=600
+
+[Install]
+WantedBy=default.target

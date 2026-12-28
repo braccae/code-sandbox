@@ -83,8 +83,9 @@ Only enable rootless Podman when a workflow genuinely requires a separate base O
 ```
 
 Security invariants for Podman profiles:
-- Invoked strictly as rootless `sandbox` user (never rootful Podman, never `--privileged`, always `--cap-drop=ALL` and `--security-opt=no-new-privileges`).
+- Invoked strictly as rootless `sandbox` user with `--security-opt=no-new-privileges` (never rootful Podman, never `--privileged`).
+- Podman's default namespaced capabilities are retained because package managers such as `dnf` need them to create symlinks, users, and file ownership. They remain capabilities inside the unprivileged user namespace and grant no host privilege.
 - Models cannot choose images or run `podman build`.
 - The Podman socket is never mounted into host-native `bwrap` jobs or containers.
 
-The provided hardened systemd unit enables `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, and `ProtectHome=yes`. Rootless Podman may need these relaxed via a unit drop-in (setuid `newuidmap`/`newgidmap` and `/run/user` access) before a Podman profile will run; validate the profile after adding the drop-in.
+The provided systemd unit supports this by keeping `RestrictSUIDSGID=yes` and `ProtectHome=yes`, while leaving `NoNewPrivileges` unset and setting writable `HOME` and `XDG_RUNTIME_DIR` paths under `/var/lib/sandbox-mcp`. Configure `/etc/subuid` and `/etc/subgid` for `sandbox`, pre-pull the pinned image as `sandbox`, and validate the Podman profile before relying on it.

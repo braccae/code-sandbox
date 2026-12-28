@@ -37,7 +37,10 @@ func buildPodmanCommand(cfg *config.Config, ws *workspace.Metadata, prof config.
 		"--init",
 		"--network=host",
 		"--security-opt=no-new-privileges",
-		"--cap-drop=ALL",
+		// Keep Podman's default rootless capabilities inside the user
+		// namespace: package managers (dnf/apt) need them to create users,
+		// symlinks, and ownership metadata. The user namespace still bounds
+		// every capability to the unprivileged sandbox user.
 		"--workdir", containerWorkdir,
 		"--volume", ws.WorkDir + ":/workspace:rw",
 		"--volume", ws.HomeDir + ":/home/sandbox:rw",

@@ -6,7 +6,7 @@
   "cache_dir": "/var/cache/sandbox-mcp",
   "bwrap_path": "/usr/bin/bwrap",
   "podman_path": "/usr/bin/podman",
-  "enable_podman": false,
+  "enable_podman": true,
   "json_response": true,
   "max_concurrent_jobs": 8,
   "max_read_bytes": 262144,
@@ -78,6 +78,20 @@
         "cpu_time_seconds": 60,
         "max_file_size_mb": 64,
         "max_open_files": 512
+      }
+    },
+    "rootless-podman": {
+      "description": "Rootless Podman AlmaLinux 10 fake-root environment with one shared pinned image",
+      "runtime": "podman",
+      "image": "docker.io/library/almalinux@sha256:c2c2bc66b35d7c160d5f36a2fdb101a14f1ef826fe484bc71ad2a913ce8fdc03",
+      "shared_caches": [],
+      "default_job_timeout_seconds": 300,
+      "max_job_timeout_seconds": 900,
+      "max_output_bytes": 1048576,
+      "max_concurrent_jobs": 1,
+      "limits": {
+        "memory_mb": 2048,
+        "max_processes": 512
       }
     }
   }

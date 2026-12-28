@@ -29,38 +29,50 @@ Bubblewrap job / os.Root workspace tool
 ## 1. Host Prerequisites & Process Isolation
 
 - Run `sandbox-mcp` as `User=sandbox` / `Group=sandbox`.
-- Run `cloudflared` as a **separate** unprivileged system user (for example `User=cloudflared`).
+- Run `cloudflared` as a **separate** unprivileged system user (`cloudflared`) using a rootless Podman Quadlet.
 - `cloudflared` must **not** have read access to `/var/lib/sandbox-mcp/state` or `/var/lib/sandbox-mcp/state/origin-bearer.token` (`0600 sandbox:sandbox`).
-- `sandbox-mcp` must **not** have read access to `cloudflared` tunnel credentials (`/etc/cloudflared/*`).
+- `sandbox-mcp` must **not** have read access to `cloudflared` tunnel credentials or its Podman secret store.
 - Neither service runs as root.
 
-## 2. Cloudflare Tunnel Configuration
+## 2. Cloudflare Tunnel Configuration (rootless Podman Quadlet)
 
-Create a named tunnel in Cloudflare Zero Trust and route an origin hostname (for example `sandbox-mcp-origin.example.com`) to the loopback MCP service.
+The tunnel is a remotely-managed Cloudflare Tunnel. Create it in Zero Trust, add a public hostname (for example `sandbox-mcp-origin.example.com`) with service URL `http://127.0.0.1:8787`, and copy the tunnel token into a rootless Podman secret. The connector runs `docker.io/cloudflare/cloudflared:latest` with `Network=host`, which lets it reach the loopback-only MCP service from rootless Podman.
 
-Example `/etc/cloudflared/config.yml` (owned by `cloudflared:cloudflared`, mode `0600`):
+```sh
+# One-time host/user setup
+sudo useradd --system --home-dir /var/lib/cloudflared --create-home --shell /usr/sbin/nologin cloudflared
+sudo usermod --add-subuids 300000-365535 --add-subgids 300000-365535 cloudflared
+sudo loginctl enable-linger cloudflared
+UID_C=$(id -u cloudflared)
 
-```yaml
-tunnel: <TUNNEL-UUID>
-credentials-file: /etc/cloudflared/<TUNNEL-UUID>.json
+# Install the Quadlet from deploy/quadlet/cloudflared.container
+sudo install -d -o root -g root -m 0755 "/etc/containers/systemd/users/${UID_C}"
+sudo install -m 0644 deploy/quadlet/cloudflared.container "/etc/containers/systemd/users/${UID_C}/cloudflared.container"
 
-ingress:
-  - hostname: sandbox-mcp-origin.example.com
-    service: http://127.0.0.1:8787
-    originRequest:
-      # Optional defense-in-depth: rewrite Host header to match loopback if
-      # allowed_hosts is restricted to 127.0.0.1:8787 in config.json.
-      httpHostHeader: 127.0.0.1:8787
-      connectTimeout: 10s
-      noTLSVerify: false
-  - service: http_status:404
+# Feed the token from stdin; avoid putting it in shell history or unit files.
+read -rsp 'Cloudflare tunnel token: ' CF_TUNNEL_TOKEN; echo
+printf '%s' "$CF_TUNNEL_TOKEN" | sudo -u cloudflared \
+  env HOME=/var/lib/cloudflared XDG_RUNTIME_DIR="/run/user/${UID_C}" \
+  podman secret create cloudflared_tunnel_token -
+unset CF_TUNNEL_TOKEN
+
+# Start now. The Quadlet generator applies [Install] WantedBy=default.target
+# itself, so no `systemctl --user enable` is needed (and generated units
+# cannot be enabled directly).
+sudo -u cloudflared env HOME=/var/lib/cloudflared XDG_RUNTIME_DIR="/run/user/${UID_C}" \
+  systemctl --user daemon-reload
+sudo -u cloudflared env HOME=/var/lib/cloudflared XDG_RUNTIME_DIR="/run/user/${UID_C}" \
+  systemctl --user start cloudflared.service
 ```
 
-Verify `cloudflared` cannot reach any path on `sandbox-mcp` without the origin bearer token:
+The Quadlet runs as the unprivileged `cloudflared` user, never root; it only sees the tunnel token via `TUNNEL_TOKEN` and cannot read `/var/lib/sandbox-mcp`. Verify both layers reject unauthenticated access:
 
 ```sh
 curl -i http://127.0.0.1:8787/mcp
 # Expect: HTTP/1.1 401 Unauthorized
+
+sudo -u cloudflared env HOME=/var/lib/cloudflared XDG_RUNTIME_DIR="/run/user/${UID_C}" \
+  journalctl --user -u cloudflared.service -n 30 --no-pager
 ```
 
 ## 3. Cloudflare Access Policy on the Origin Hostname

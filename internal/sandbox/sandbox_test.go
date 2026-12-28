@@ -120,8 +120,11 @@ func TestPodmanBuilderNoPrivileged(t *testing.T) {
 	if slices.Contains(spec.Args, "--privileged") {
 		t.Fatalf("podman must never pass --privileged")
 	}
-	if !slices.Contains(spec.Args, "--cap-drop=ALL") || !slices.Contains(spec.Args, "--security-opt=no-new-privileges") {
-		t.Fatalf("missing podman hardening flags: %v", spec.Args)
+	if slices.Contains(spec.Args, "--cap-drop=ALL") {
+		t.Fatalf("podman must retain namespaced root capabilities for package managers: %v", spec.Args)
+	}
+	if !slices.Contains(spec.Args, "--security-opt=no-new-privileges") {
+		t.Fatalf("missing podman no-new-privileges flag: %v", spec.Args)
 	}
 	if !slices.Contains(spec.Args, "docker.io/library/ubuntu:24.04") {
 		t.Fatalf("missing pinned image in args: %v", spec.Args)
