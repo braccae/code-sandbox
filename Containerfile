@@ -61,7 +61,10 @@ RUN --mount=type=cache,target=/tmp/go/pkg/mod \
 # Node-based language servers, linters, formatters, and structural search.
 # ast-grep installs both `ast-grep` and `sg`; remove the `sg` shim so it never
 # shadows the system shadow-utils `sg` command.
-RUN npm install -g --prefix /usr/local --no-audit --no-fund --loglevel=error \
+RUN set -eux; \
+    mkdir -p /tmp/npm-home /tmp/npm-cache; \
+    HOME=/tmp/npm-home npm_config_cache=/tmp/npm-cache \
+        npm install -g --prefix /usr/local --no-audit --no-fund --loglevel=error \
         "typescript@${TYPESCRIPT_VERSION}" \
         "typescript-language-server@${TYPESCRIPT_LS_VERSION}" \
         "eslint@${ESLINT_VERSION}" \
@@ -72,10 +75,10 @@ RUN npm install -g --prefix /usr/local --no-audit --no-fund --loglevel=error \
         "vscode-langservers-extracted@${VSCODE_LS_VERSION}" \
         "markdownlint-cli2@${MARKDOWNLINT_VERSION}" \
         "@ast-grep/cli@${AST_GREP_VERSION}" \
-        "tree-sitter-cli@${TREE_SITTER_VERSION}" && \
-    rm -f /usr/local/bin/sg && \
-    npm cache clean --force 2>/dev/null || true && \
-    rm -rf /root/.npm
+        "tree-sitter-cli@${TREE_SITTER_VERSION}"; \
+    rm -f /usr/local/bin/sg; \
+    rm -rf /tmp/npm-home /tmp/npm-cache; \
+    rm -rf /root/.npm 2>/dev/null || true
 
 # Python linters/type checker installed in isolated uv tool envs under /opt.
 RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin UV_CACHE_DIR=/tmp/uv-cache \
