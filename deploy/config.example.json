@@ -13,6 +13,18 @@
   "max_write_bytes": 1048576,
   "max_search_matches": 200,
   "max_job_wait_seconds": 20,
+  "openbao": {
+    "enabled": false,
+    "address": "https://openbao.example.internal:8200",
+    "ca_cert": "/etc/sandbox-mcp/openbao-ca.crt",
+    "role_id_file": "/var/lib/sandbox-mcp/openbao/role_id",
+    "secret_id_file": "/var/lib/sandbox-mcp/openbao/secret_id",
+    "approle_mount": "approle",
+    "request_timeout_seconds": 10,
+    "max_lease_seconds": 600,
+    "default_token_ttl_seconds": 300,
+    "renew_before_seconds": 60
+  },
   "ro_system_paths": [
     "/usr",
     "/bin",
@@ -62,7 +74,8 @@
         "cpu_time_seconds": 300,
         "max_file_size_mb": 256,
         "max_open_files": 1024
-      }
+      },
+      "secret_bindings": []
     },
     "readonly-tools": {
       "description": "Restricted host-native profile with explicit command allowlist",

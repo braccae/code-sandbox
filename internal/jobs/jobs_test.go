@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,8 +16,20 @@ import (
 
 // TestMain allows the test binary itself to act as the detached `exec-job` supervisor.
 func TestMain(m *testing.M) {
-	if len(os.Args) >= 4 && os.Args[1] == "exec-job" && os.Args[2] == "--job-dir" {
-		if err := RunSupervisor(os.Args[3]); err != nil {
+	if len(os.Args) >= 2 && os.Args[1] == "exec-job" {
+		fs := flag.NewFlagSet("exec-job", flag.ExitOnError)
+		jobDir := fs.String("job-dir", "", "")
+		secretEnvStdin := fs.Bool("secret-env-stdin", false, "")
+		_ = fs.Parse(os.Args[2:])
+		var secretEnv map[string]string
+		if *secretEnvStdin {
+			var err error
+			secretEnv, err = ReadSecretEnv(os.Stdin)
+			if err != nil {
+				os.Exit(1)
+			}
+		}
+		if err := RunSupervisorWithSecrets(*jobDir, secretEnv); err != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)

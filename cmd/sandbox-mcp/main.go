@@ -24,6 +24,7 @@ import (
 	"github.com/braccae/code-sandbox/internal/config"
 	"github.com/braccae/code-sandbox/internal/jobs"
 	"github.com/braccae/code-sandbox/internal/mcpserver"
+	"github.com/braccae/code-sandbox/internal/openbao"
 	"github.com/braccae/code-sandbox/internal/workspace"
 )
 
@@ -105,6 +106,16 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer jobMgr.Close()
+	jobMgr.SetAuditor(auditor)
+	if cfg.OpenBao != nil && cfg.OpenBao.Enabled {
+		obClient, err := openbao.NewClient(cfg.OpenBao, logger)
+		if err != nil {
+			return fmt.Errorf("init openbao client: %w", err)
+		}
+		jobMgr.SetSecretProvider(obClient)
+		logger.Info("openbao ephemeral secret injection enabled", "address", cfg.OpenBao.Address)
+	}
 	srv, err := mcpserver.New(cfg, token, wsMgr, jobMgr, auditor, logger)
 	if err != nil {
 		return err
@@ -145,13 +156,22 @@ func cmdServe(args []string) error {
 func cmdExecJob(args []string) error {
 	fs := flag.NewFlagSet("exec-job", flag.ContinueOnError)
 	jobDir := fs.String("job-dir", "", "Path to job state directory containing spec.json")
+	secretEnvStdin := fs.Bool("secret-env-stdin", false, "Read ephemeral secret env JSON map from stdin")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *jobDir == "" {
 		return errors.New("--job-dir is required")
 	}
-	return jobs.RunSupervisor(*jobDir)
+	var secretEnv map[string]string
+	if *secretEnvStdin {
+		var err error
+		secretEnv, err = jobs.ReadSecretEnv(os.Stdin)
+		if err != nil {
+			return err
+		}
+	}
+	return jobs.RunSupervisorWithSecrets(*jobDir, secretEnv)
 }
 
 func cmdTokenGen(args []string) error {
@@ -190,6 +210,9 @@ func cmdValidateConfig(args []string) error {
 	}
 	if _, err := auth.LoadTokenFile(cfg.TokenFile); err != nil {
 		return fmt.Errorf("config valid, but token_file check failed: %w", err)
+	}
+	if err := openbao.ValidateCredentialFiles(cfg.OpenBao); err != nil {
+		return fmt.Errorf("config valid, but openbao credential check failed: %w", err)
 	}
 	fmt.Printf("config OK: listen=%s default_profile=%s profiles=%d\n", cfg.ListenAddr, cfg.DefaultProfile, len(cfg.Profiles))
 	return nil

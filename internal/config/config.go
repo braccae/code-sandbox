@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,9 +27,43 @@ const (
 	DefaultMaxJobsGlobal = 8
 	DefaultMaxJobsWS     = 4
 	DefaultSearchMatches = 200
+
+	SecretKindKV       = "kv"
+	SecretKindDatabase = "database"
+	SecretKindToken    = "token"
+
+	DefaultOpenBaoAppRoleMount = "approle"
+	DefaultOpenBaoKVMount      = "secret"
+	DefaultOpenBaoDBMount      = "database"
+	DefaultOpenBaoTimeoutSec   = 10
+	MaxOpenBaoTimeoutSec       = 60
+	DefaultOpenBaoMaxLeaseSec  = 600
+	DefaultOpenBaoTokenTTLSec  = 300
+	DefaultOpenBaoRenewSec     = 60
 )
 
-var validNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+var (
+	validNameRe     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	validEnvKeyRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+	validPathSegRe  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+	blockedEnvNames = map[string]bool{
+		"PATH":             true,
+		"HOME":             true,
+		"TMPDIR":           true,
+		"TEMP":             true,
+		"TMP":              true,
+		"USER":             true,
+		"LOGNAME":          true,
+		"SHELL":            true,
+		"IFS":              true,
+		"ENV":              true,
+		"BASH_ENV":         true,
+		"UV_CACHE_DIR":     true,
+		"PNPM_STORE_DIR":   true,
+		"XDG_RUNTIME_DIR":  true,
+		"DBUS_SESSION_BUS": true,
+	}
+)
 
 // Config is the top-level admin configuration loaded on startup.
 // Models cannot override profiles, images, host paths, or privileged options.
@@ -55,6 +90,45 @@ type Config struct {
 	MaxSearchMatches           int                       `json:"max_search_matches,omitempty"`
 	MaxJobWaitSeconds          int                       `json:"max_job_wait_seconds,omitempty"`
 	JSONResponse               bool                      `json:"json_response,omitempty"`
+	OpenBao                    *OpenBaoConfig            `json:"openbao,omitempty"`
+}
+
+// OpenBaoConfig configures optional OpenBao-backed ephemeral secret injection.
+// Disabled by default; credentials and CA files live in runtime paths and are never baked.
+type OpenBaoConfig struct {
+	Enabled                bool   `json:"enabled"`
+	Address                string `json:"address,omitempty"`
+	CACert                 string `json:"ca_cert,omitempty"`
+	RoleIDFile             string `json:"role_id_file,omitempty"`
+	SecretIDFile           string `json:"secret_id_file,omitempty"`
+	AppRoleMount           string `json:"approle_mount,omitempty"`
+	RequestTimeoutSeconds  int    `json:"request_timeout_seconds,omitempty"`
+	MaxLeaseSeconds        int    `json:"max_lease_seconds,omitempty"`
+	DefaultTokenTTLSeconds int    `json:"default_token_ttl_seconds,omitempty"`
+	RenewBeforeSeconds     int    `json:"renew_before_seconds,omitempty"`
+}
+
+// SecretBinding is an admin-defined per-profile secret injected into sandbox job env.
+// Models cannot specify or override secret paths, roles, or TTLs.
+type SecretBinding struct {
+	Env        string `json:"env"`
+	Kind       string `json:"kind"` // "kv", "database", or "token"
+	Required   *bool  `json:"required,omitempty"`
+	Mount      string `json:"mount,omitempty"`
+	Path       string `json:"path,omitempty"`
+	Field      string `json:"field,omitempty"`
+	Version    int    `json:"version,omitempty"`
+	Role       string `json:"role,omitempty"`
+	TokenRole  string `json:"token_role,omitempty"`
+	TTLSeconds int    `json:"ttl_seconds,omitempty"`
+}
+
+// IsRequired reports whether failure to fetch this binding fails the job closed (default true).
+func (b SecretBinding) IsRequired() bool {
+	if b.Required == nil {
+		return true
+	}
+	return *b.Required
 }
 
 // SharedCacheCfg maps a named cache subdirectory under CacheDir into the sandbox.
@@ -88,6 +162,7 @@ type ProfileConfig struct {
 	MaxOutputBytes           int64             `json:"max_output_bytes,omitempty"`
 	MaxConcurrentJobs        int               `json:"max_concurrent_jobs,omitempty"`
 	Limits                   ResourceLimits    `json:"limits,omitempty"`
+	SecretBindings           []SecretBinding   `json:"secret_bindings,omitempty"`
 }
 
 // DefaultROSystemPaths returns the default curated read-only host system directories.
@@ -200,6 +275,24 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 		return fmt.Errorf("token_file %q must not be inside workspaces_dir or cache_dir", c.TokenFile)
 	}
 
+	type protectedPath struct {
+		name string
+		path string
+	}
+	protectedPaths := []protectedPath{
+		{name: "state_dir", path: c.StateDir},
+		{name: "token_file", path: c.TokenFile},
+	}
+	if c.OpenBao != nil && c.OpenBao.Enabled {
+		if err := c.validateOpenBaoConfig(); err != nil {
+			return fmt.Errorf("openbao: %w", err)
+		}
+		protectedPaths = append(protectedPaths,
+			protectedPath{name: "openbao.role_id_file", path: c.OpenBao.RoleIDFile},
+			protectedPath{name: "openbao.secret_id_file", path: c.OpenBao.SecretIDFile},
+		)
+	}
+
 	if c.BwrapPath == "" {
 		c.BwrapPath = DefaultBwrapPath
 	}
@@ -217,7 +310,14 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 		c.ROSystemPaths = DefaultROSystemPaths()
 	}
 	for _, p := range c.ROSystemPaths {
-		if err := validateROBindPath(p, c.StateDir, c.TokenFile); err != nil {
+		if err := validateROBindPath(p, func(clean string) error {
+			for _, prot := range protectedPaths {
+				if prot.path != "" && pathsOverlap(clean, prot.path) {
+					return fmt.Errorf("bind path %q overlaps %s %q", clean, prot.name, prot.path)
+				}
+			}
+			return nil
+		}); err != nil {
 			return fmt.Errorf("ro_system_paths: %w", err)
 		}
 	}
@@ -226,7 +326,14 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 		c.ROEtcFiles = DefaultROEtcFiles()
 	}
 	for _, p := range c.ROEtcFiles {
-		if err := validateROBindPath(p, c.StateDir, c.TokenFile); err != nil {
+		if err := validateROBindPath(p, func(clean string) error {
+			for _, prot := range protectedPaths {
+				if prot.path != "" && pathsOverlap(clean, prot.path) {
+					return fmt.Errorf("bind path %q overlaps %s %q", clean, prot.name, prot.path)
+				}
+			}
+			return nil
+		}); err != nil {
 			return fmt.Errorf("ro_etc_files: %w", err)
 		}
 	}
@@ -320,7 +427,14 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 			prof.Limits.MaxFileSizeMB = 256
 		}
 		for _, p := range prof.ExtraROPaths {
-			if err := validateROBindPath(p, c.StateDir, c.TokenFile); err != nil {
+			if err := validateROBindPath(p, func(clean string) error {
+				for _, prot := range protectedPaths {
+					if prot.path != "" && pathsOverlap(clean, prot.path) {
+						return fmt.Errorf("bind path %q overlaps %s %q", clean, prot.name, prot.path)
+					}
+				}
+				return nil
+			}); err != nil {
 				return fmt.Errorf("profile %q extra_ro_paths: %w", name, err)
 			}
 		}
@@ -329,10 +443,213 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 				return fmt.Errorf("profile %q references unknown shared cache %q", name, cn)
 			}
 		}
+		if err := c.validateSecretBindings(name, prof.SecretBindings); err != nil {
+			return err
+		}
 		c.Profiles[name] = prof
 	}
 
 	return nil
+}
+
+// ValidateEnvKey verifies an environment variable name is syntactically valid and not in the blocked set.
+func ValidateEnvKey(k string) error {
+	if !validEnvKeyRe.MatchString(k) {
+		return fmt.Errorf("invalid env variable name %q", k)
+	}
+	upper := strings.ToUpper(k)
+	if blockedEnvNames[upper] || strings.HasPrefix(upper, "LD_") || strings.HasPrefix(upper, "DYLD_") {
+		return fmt.Errorf("env variable %q is not permitted", k)
+	}
+	return nil
+}
+
+func (c *Config) validateOpenBaoConfig() error {
+	ob := c.OpenBao
+	addr := strings.TrimSpace(ob.Address)
+	if addr == "" {
+		return errors.New("address is required when enabled")
+	}
+	u, err := url.Parse(addr)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("address %q must be a clean https:// URL", ob.Address)
+	}
+	ob.Address = strings.TrimRight(addr, "/")
+
+	if ob.CACert != "" {
+		if !filepath.IsAbs(ob.CACert) {
+			return fmt.Errorf("ca_cert %q must be an absolute path", ob.CACert)
+		}
+		ob.CACert = filepath.Clean(ob.CACert)
+		if pathsOverlap(ob.CACert, c.WorkspacesDir) || pathsOverlap(ob.CACert, c.CacheDir) {
+			return fmt.Errorf("ca_cert %q must not overlap workspaces_dir or cache_dir", ob.CACert)
+		}
+	}
+
+	for field, p := range map[string]*string{
+		"role_id_file":   &ob.RoleIDFile,
+		"secret_id_file": &ob.SecretIDFile,
+	} {
+		if *p == "" {
+			return fmt.Errorf("%s is required when enabled", field)
+		}
+		if !filepath.IsAbs(*p) {
+			return fmt.Errorf("%s %q must be an absolute path", field, *p)
+		}
+		*p = filepath.Clean(*p)
+		if pathsOverlap(*p, c.WorkspacesDir) || pathsOverlap(*p, c.CacheDir) {
+			return fmt.Errorf("%s %q must not overlap workspaces_dir or cache_dir", field, *p)
+		}
+	}
+
+	if ob.AppRoleMount == "" {
+		ob.AppRoleMount = DefaultOpenBaoAppRoleMount
+	}
+	mount, err := cleanOpenBaoPath(ob.AppRoleMount)
+	if err != nil {
+		return fmt.Errorf("approle_mount %q: %w", ob.AppRoleMount, err)
+	}
+	ob.AppRoleMount = mount
+
+	if ob.RequestTimeoutSeconds < 0 {
+		return errors.New("request_timeout_seconds must not be negative")
+	}
+	if ob.RequestTimeoutSeconds == 0 {
+		ob.RequestTimeoutSeconds = DefaultOpenBaoTimeoutSec
+	}
+	if ob.RequestTimeoutSeconds > MaxOpenBaoTimeoutSec {
+		return fmt.Errorf("request_timeout_seconds %d exceeds maximum %d", ob.RequestTimeoutSeconds, MaxOpenBaoTimeoutSec)
+	}
+
+	if ob.MaxLeaseSeconds < 0 {
+		return errors.New("max_lease_seconds must not be negative")
+	}
+	if ob.MaxLeaseSeconds == 0 {
+		ob.MaxLeaseSeconds = DefaultOpenBaoMaxLeaseSec
+	}
+
+	if ob.DefaultTokenTTLSeconds < 0 {
+		return errors.New("default_token_ttl_seconds must not be negative")
+	}
+	if ob.DefaultTokenTTLSeconds == 0 {
+		ob.DefaultTokenTTLSeconds = DefaultOpenBaoTokenTTLSec
+		if ob.DefaultTokenTTLSeconds > ob.MaxLeaseSeconds {
+			ob.DefaultTokenTTLSeconds = ob.MaxLeaseSeconds
+		}
+	}
+	if ob.DefaultTokenTTLSeconds > ob.MaxLeaseSeconds {
+		return fmt.Errorf("default_token_ttl_seconds %d exceeds max_lease_seconds %d", ob.DefaultTokenTTLSeconds, ob.MaxLeaseSeconds)
+	}
+
+	if ob.RenewBeforeSeconds < 0 {
+		return errors.New("renew_before_seconds must not be negative")
+	}
+	if ob.RenewBeforeSeconds == 0 {
+		ob.RenewBeforeSeconds = DefaultOpenBaoRenewSec
+	}
+
+	return nil
+}
+
+func (c *Config) validateSecretBindings(profileName string, bindings []SecretBinding) error {
+	if len(bindings) == 0 {
+		return nil
+	}
+	if c.OpenBao == nil || !c.OpenBao.Enabled {
+		return fmt.Errorf("profile %q defines secret_bindings, but openbao is not enabled", profileName)
+	}
+
+	seenEnv := make(map[string]bool, len(bindings))
+	for i := range bindings {
+		b := &bindings[i]
+		if err := ValidateEnvKey(b.Env); err != nil {
+			return fmt.Errorf("profile %q secret_bindings[%d]: %w", profileName, i, err)
+		}
+		if seenEnv[b.Env] {
+			return fmt.Errorf("profile %q secret_bindings[%d]: duplicate env %q", profileName, i, b.Env)
+		}
+		seenEnv[b.Env] = true
+
+		switch b.Kind {
+		case SecretKindKV:
+			if b.Role != "" || b.TokenRole != "" || b.TTLSeconds != 0 {
+				return fmt.Errorf("profile %q secret_bindings[%d] (%s): kv binding must not set role, token_role, or ttl_seconds", profileName, i, b.Env)
+			}
+			if b.Mount == "" {
+				b.Mount = DefaultOpenBaoKVMount
+			}
+			m, err := cleanOpenBaoPath(b.Mount)
+			if err != nil {
+				return fmt.Errorf("profile %q secret_bindings[%d] (%s) mount: %w", profileName, i, b.Env, err)
+			}
+			b.Mount = m
+			p, err := cleanOpenBaoPath(b.Path)
+			if err != nil {
+				return fmt.Errorf("profile %q secret_bindings[%d] (%s) path: %w", profileName, i, b.Env, err)
+			}
+			b.Path = p
+			if strings.TrimSpace(b.Field) == "" {
+				return fmt.Errorf("profile %q secret_bindings[%d] (%s): kv binding requires field", profileName, i, b.Env)
+			}
+			if b.Version < 0 {
+				return fmt.Errorf("profile %q secret_bindings[%d] (%s): version must not be negative", profileName, i, b.Env)
+			}
+
+		case SecretKindDatabase:
+			if b.Path != "" || b.Version != 0 || b.TokenRole != "" || b.TTLSeconds != 0 {
+				return fmt.Errorf("profile %q secret_bindings[%d] (%s): database binding must not set path, version, token_role, or ttl_seconds", profileName, i, b.Env)
+			}
+			if b.Mount == "" {
+				b.Mount = DefaultOpenBaoDBMount
+			}
+			m, err := cleanOpenBaoPath(b.Mount)
+			if err != nil {
+				return fmt.Errorf("profile %q secret_bindings[%d] (%s) mount: %w", profileName, i, b.Env, err)
+			}
+			b.Mount = m
+			if !validPathSegRe.MatchString(b.Role) {
+				return fmt.Errorf("profile %q secret_bindings[%d] (%s): invalid database role %q", profileName, i, b.Env, b.Role)
+			}
+			if b.Field != "username" && b.Field != "password" {
+				return fmt.Errorf("profile %q secret_bindings[%d] (%s): database field must be \"username\" or \"password\"", profileName, i, b.Env)
+			}
+
+		case SecretKindToken:
+			if b.Mount != "" || b.Path != "" || b.Field != "" || b.Version != 0 || b.Role != "" {
+				return fmt.Errorf("profile %q secret_bindings[%d] (%s): token binding must not set mount, path, field, version, or role", profileName, i, b.Env)
+			}
+			if !validPathSegRe.MatchString(b.TokenRole) {
+				return fmt.Errorf("profile %q secret_bindings[%d] (%s): invalid token_role %q", profileName, i, b.Env, b.TokenRole)
+			}
+			if b.TTLSeconds < 0 {
+				return fmt.Errorf("profile %q secret_bindings[%d] (%s): ttl_seconds must not be negative", profileName, i, b.Env)
+			}
+			if b.TTLSeconds > c.OpenBao.MaxLeaseSeconds {
+				return fmt.Errorf("profile %q secret_bindings[%d] (%s): ttl_seconds %d exceeds openbao.max_lease_seconds %d", profileName, i, b.Env, b.TTLSeconds, c.OpenBao.MaxLeaseSeconds)
+			}
+
+		default:
+			return fmt.Errorf("profile %q secret_bindings[%d] (%s): unsupported kind %q (must be %q, %q, or %q)", profileName, i, b.Env, b.Kind, SecretKindKV, SecretKindDatabase, SecretKindToken)
+		}
+	}
+	return nil
+}
+
+func cleanOpenBaoPath(raw string) (string, error) {
+	trimmed := strings.Trim(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", errors.New("path must not be empty")
+	}
+	if strings.ContainsAny(trimmed, "?#\\") {
+		return "", fmt.Errorf("path %q contains invalid characters", raw)
+	}
+	parts := strings.Split(trimmed, "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("path %q contains invalid segment", raw)
+		}
+	}
+	return trimmed, nil
 }
 
 // IsValidIdentifier checks workspace IDs, profile names, and cache keys.
@@ -363,7 +680,7 @@ func pathsOverlap(a, b string) bool {
 	return false
 }
 
-func validateROBindPath(p, stateDir, tokenFile string) error {
+func validateROBindPath(p string, checkProtected func(clean string) error) error {
 	if !filepath.IsAbs(p) {
 		return fmt.Errorf("path %q must be absolute", p)
 	}
@@ -371,11 +688,5 @@ func validateROBindPath(p, stateDir, tokenFile string) error {
 	if clean == "/" {
 		return errors.New("cannot bind root '/' into sandbox")
 	}
-	if pathsOverlap(clean, stateDir) {
-		return fmt.Errorf("bind path %q overlaps state_dir %q", clean, stateDir)
-	}
-	if pathsOverlap(clean, tokenFile) {
-		return fmt.Errorf("bind path %q overlaps token_file %q", clean, tokenFile)
-	}
-	return nil
+	return checkProtected(clean)
 }
