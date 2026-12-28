@@ -222,3 +222,57 @@ bao write auth/token/roles/sandbox-job \
 - **No secret persistence**: Secret values are passed to the detached `exec-job` supervisor over an in-memory pipe and injected only into the `bwrap`/`podman` process environment (`--env KEY` by name for Podman; scrubbed `cmd.Env` for `bwrap`). Secret values are never written to `spec.json`, `meta.json`, `audit.jsonl`, command-line arguments, or MCP API responses.
 - **Lifecycle & revocation**: Secrets are fetched per job after request validation and before launch. Database lease IDs and child token accessors are tracked in memory by `sandbox-mcp` and revoked on terminal status or cancellation where policy allows. If `sandbox-mcp` crashes or restarts while detached jobs are running, OpenBao TTL expiry revokes the credentials automatically.
 - **Command visibility caveat**: Any command executed in a profile with `secret_bindings` can still read or print its own environment variables (for example via `env` or `printenv`), which would appear in job `stdout`/`stderr`. Attach `secret_bindings` only to dedicated profiles that require them, and keep OpenBao policies minimal and short-lived.
+
+## Optional Language Server Protocol (LSP) Tools
+
+`sandbox-mcp` includes an optional LSP client and five read-only MCP tools (`lsp_diagnostics`, `lsp_hover`, `lsp_definition`, `lsp_references`, and `lsp_symbols`). It is disabled by default (`lsp.enabled: false`); when disabled, the LSP tools are not registered and existing server behavior is unchanged.
+
+### Built-In Language Server Registry
+
+When `lsp.enabled` is `true`, the following language servers are registered by default and resolved from the workspace profile's `path_env`:
+
+| Language | Extensions | Default Command |
+| --- | --- | --- |
+| `python` | `.py`, `.pyi` | `basedpyright-langserver --stdio` |
+| `typescript` | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` | `typescript-language-server --stdio` |
+| `bash` | `.sh`, `.bash` | `bash-language-server start` |
+| `yaml` | `.yml`, `.yaml` | `yaml-language-server --stdio` |
+| `json` | `.json`, `.jsonc` | `vscode-json-language-server --stdio` |
+
+### Configuration & Overrides
+
+Administrators can tune session limits, timeouts, and per-language command or extension overrides under the top-level `lsp` section in `config.json`:
+
+```json
+"lsp": {
+  "enabled": true,
+  "idle_timeout_seconds": 300,
+  "max_sessions": 4,
+  "request_timeout_seconds": 15,
+  "servers": {
+    "python": {
+      "command": ["basedpyright-langserver", "--stdio"]
+    },
+    "bash": {
+      "disabled": true
+    },
+    "go": {
+      "command": ["gopls"],
+      "extensions": [".go"]
+    }
+  }
+}
+```
+
+- `idle_timeout_seconds`: Idle timeout before an unused `(workspace, language)` LSP process is shut down (default `300`, max `3600`).
+- `max_sessions`: Maximum concurrent persistent LSP server processes across all workspaces (default `4`, max `64`). When at capacity, the least-recently-used idle session is evicted.
+- `request_timeout_seconds`: Per-request timeout for LSP RPC calls (default `15`, max `30`).
+- `servers`: Optional map keyed by lowercase language identifier to override built-in `command`/`extensions`, disable a built-in server (`"disabled": true`), or register a custom language server. Duplicate extension mappings across enabled servers are rejected at config load time.
+
+### Isolation, Security & Limitations
+
+- **Unprivileged Bubblewrap isolation**: Each `(workspace, language)` server starts lazily inside `bwrap` with `--unshare-pid`, `--unshare-ipc`, `--unshare-uts`, `--new-session`, `--die-with-parent`, `--clearenv`, curated read-only toolchain and `/etc` binds, the target workspace bound at `/workspace`, and private `tmpfs` mounts for `/tmp` and `/home/sandbox`.
+- **No secrets or service state**: LSP processes receive an empty parent environment and never receive OpenBao AppRole credentials, profile `secret_bindings`, `state_dir`, `token_file`, or other workspaces.
+- **Fail closed**: If `bwrap` or the configured language server executable is missing or not executable, the LSP call fails closed rather than executing on the host.
+- **Host runtime only (v1)**: Workspaces using `"runtime": "podman"` return a clear unsupported error for LSP calls.
+- **Disk-only sync and URI confinement**: Every call reads the current file from disk using `os.Root` (rejecting symlinks and traversal), sends `didOpen` or full-text `didChange` when content changes, and uses `rootUri: file:///workspace`. All returned `file:///workspace/...` URIs are converted to workspace-relative paths and any result outside `/workspace` is discarded. All MCP coordinates are 1-based and converted to/from 0-based LSP coordinates internally.

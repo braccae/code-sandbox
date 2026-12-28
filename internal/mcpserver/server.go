@@ -10,6 +10,7 @@ import (
 	"github.com/braccae/code-sandbox/internal/auth"
 	"github.com/braccae/code-sandbox/internal/config"
 	"github.com/braccae/code-sandbox/internal/jobs"
+	"github.com/braccae/code-sandbox/internal/lsp"
 	"github.com/braccae/code-sandbox/internal/workspace"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -19,6 +20,7 @@ type Server struct {
 	cfg      *config.Config
 	wsMgr    *workspace.Manager
 	jobMgr   *jobs.Manager
+	lspMgr   *lsp.Manager
 	auditor  *audit.Logger
 	mcpSrv   *mcp.Server
 	httpHdlr http.Handler
@@ -75,6 +77,15 @@ func New(cfg *config.Config, token string, wsMgr *workspace.Manager, jobMgr *job
 // Handler returns the authenticated HTTP handler serving /mcp and /healthz.
 func (s *Server) Handler() http.Handler {
 	return s.httpHdlr
+}
+
+// SetLSPManager attaches an enabled LSP manager and registers the read-only LSP MCP tools.
+func (s *Server) SetLSPManager(lspMgr *lsp.Manager) {
+	if lspMgr == nil {
+		return
+	}
+	s.lspMgr = lspMgr
+	s.registerLSPTools()
 }
 
 // --- Tool Input/Output Schemas ---
@@ -180,6 +191,25 @@ type JobListInput struct {
 type JobListOutput struct {
 	Workspace string            `json:"workspace"`
 	Jobs      []jobs.JobSummary `json:"jobs"`
+}
+
+type LSPDiagnosticsInput struct {
+	Workspace   string `json:"workspace" jsonschema:"Target workspace name"`
+	Path        string `json:"path" jsonschema:"Relative file path inside workspace"`
+	WaitSeconds int    `json:"wait_seconds,omitempty" jsonschema:"Optional bounded wait in seconds for publishDiagnostics after file sync (default 3, capped by server config)"`
+}
+
+type LSPPositionInput struct {
+	Workspace string `json:"workspace" jsonschema:"Target workspace name"`
+	Path      string `json:"path" jsonschema:"Relative file path inside workspace"`
+	Line      int    `json:"line" jsonschema:"1-based line number"`
+	Character int    `json:"character" jsonschema:"1-based character offset on the line"`
+}
+
+type LSPSymbolsInput struct {
+	Workspace string `json:"workspace" jsonschema:"Target workspace name"`
+	Path      string `json:"path,omitempty" jsonschema:"Relative file path for document symbols (or language hint when query is provided)"`
+	Query     string `json:"query,omitempty" jsonschema:"Workspace symbol search query (when provided, queries workspace/symbol instead of documentSymbol)"`
 }
 
 func (s *Server) registerTools() {
@@ -363,6 +393,107 @@ func (s *Server) registerTools() {
 			Workspace: in.Workspace,
 			Jobs:      list,
 		}, nil
+	})
+}
+
+func (s *Server) registerLSPTools() {
+	falseVal := false
+	readOnly := &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: &falseVal,
+		IdempotentHint:  true,
+		OpenWorldHint:   &falseVal,
+	}
+
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name:        "lsp_diagnostics",
+		Description: "Sync a workspace file from disk with its language server and return bounded diagnostics (1-based line/character) plus settled/pending status.",
+		Annotations: readOnly,
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in LSPDiagnosticsInput) (*mcp.CallToolResult, *lsp.DiagnosticsResult, error) {
+		res, err := s.lspMgr.Diagnostics(ctx, in.Workspace, in.Path, in.WaitSeconds)
+		if err != nil {
+			s.auditErr("lsp_diagnostics", in.Workspace, "", err)
+			return nil, nil, err
+		}
+		s.auditOK("lsp_diagnostics", in.Workspace, "", map[string]any{
+			"path":     res.Path,
+			"language": res.Language,
+			"status":   res.Status,
+			"count":    len(res.Diagnostics),
+		})
+		return nil, res, nil
+	})
+
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name:        "lsp_hover",
+		Description: "Return markdown or plain-text hover documentation at a 1-based line and character position in a workspace file.",
+		Annotations: readOnly,
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in LSPPositionInput) (*mcp.CallToolResult, *lsp.HoverResult, error) {
+		res, err := s.lspMgr.Hover(ctx, in.Workspace, in.Path, in.Line, in.Character)
+		if err != nil {
+			s.auditErr("lsp_hover", in.Workspace, "", err)
+			return nil, nil, err
+		}
+		s.auditOK("lsp_hover", in.Workspace, "", map[string]any{
+			"path":     res.Path,
+			"language": res.Language,
+			"found":    res.Found,
+		})
+		return nil, res, nil
+	})
+
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name:        "lsp_definition",
+		Description: "Resolve go-to-definition locations (workspace-relative path and 1-based line/character) for a symbol in a workspace file.",
+		Annotations: readOnly,
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in LSPPositionInput) (*mcp.CallToolResult, *lsp.LocationsResult, error) {
+		res, err := s.lspMgr.Definition(ctx, in.Workspace, in.Path, in.Line, in.Character)
+		if err != nil {
+			s.auditErr("lsp_definition", in.Workspace, "", err)
+			return nil, nil, err
+		}
+		s.auditOK("lsp_definition", in.Workspace, "", map[string]any{
+			"path":     res.Path,
+			"language": res.Language,
+			"count":    len(res.Locations),
+		})
+		return nil, res, nil
+	})
+
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name:        "lsp_references",
+		Description: "Find workspace-relative reference locations (1-based line/character) for a symbol in a workspace file.",
+		Annotations: readOnly,
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in LSPPositionInput) (*mcp.CallToolResult, *lsp.LocationsResult, error) {
+		res, err := s.lspMgr.References(ctx, in.Workspace, in.Path, in.Line, in.Character)
+		if err != nil {
+			s.auditErr("lsp_references", in.Workspace, "", err)
+			return nil, nil, err
+		}
+		s.auditOK("lsp_references", in.Workspace, "", map[string]any{
+			"path":     res.Path,
+			"language": res.Language,
+			"count":    len(res.Locations),
+		})
+		return nil, res, nil
+	})
+
+	mcp.AddTool(s.mcpSrv, &mcp.Tool{
+		Name:        "lsp_symbols",
+		Description: "List bounded document symbols for a workspace file (when path is set) or search workspace symbols (when query is provided).",
+		Annotations: readOnly,
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in LSPSymbolsInput) (*mcp.CallToolResult, *lsp.SymbolsResult, error) {
+		res, err := s.lspMgr.Symbols(ctx, in.Workspace, in.Path, in.Query)
+		if err != nil {
+			s.auditErr("lsp_symbols", in.Workspace, "", err)
+			return nil, nil, err
+		}
+		s.auditOK("lsp_symbols", in.Workspace, "", map[string]any{
+			"path":      res.Path,
+			"has_query": res.Query != "",
+			"count":     len(res.Symbols),
+		})
+		return nil, res, nil
 	})
 }
 

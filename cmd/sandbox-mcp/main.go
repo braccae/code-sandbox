@@ -23,6 +23,7 @@ import (
 	"github.com/braccae/code-sandbox/internal/auth"
 	"github.com/braccae/code-sandbox/internal/config"
 	"github.com/braccae/code-sandbox/internal/jobs"
+	"github.com/braccae/code-sandbox/internal/lsp"
 	"github.com/braccae/code-sandbox/internal/mcpserver"
 	"github.com/braccae/code-sandbox/internal/openbao"
 	"github.com/braccae/code-sandbox/internal/workspace"
@@ -119,6 +120,15 @@ func cmdServe(args []string) error {
 	srv, err := mcpserver.New(cfg, token, wsMgr, jobMgr, auditor, logger)
 	if err != nil {
 		return err
+	}
+	if cfg.LSP != nil && cfg.LSP.Enabled {
+		lspMgr, err := lsp.NewManager(cfg, wsMgr, logger)
+		if err != nil {
+			return fmt.Errorf("init lsp manager: %w", err)
+		}
+		defer lspMgr.Close()
+		srv.SetLSPManager(lspMgr)
+		logger.Info("LSP tools enabled", "max_sessions", cfg.LSP.MaxSessions, "idle_timeout_seconds", cfg.LSP.IdleTimeoutSeconds)
 	}
 
 	httpSrv := &http.Server{

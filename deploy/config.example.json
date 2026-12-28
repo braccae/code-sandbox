@@ -25,6 +25,13 @@
     "default_token_ttl_seconds": 300,
     "renew_before_seconds": 60
   },
+  "lsp": {
+    "enabled": false,
+    "idle_timeout_seconds": 300,
+    "max_sessions": 4,
+    "request_timeout_seconds": 15,
+    "servers": {}
+  },
   "ro_system_paths": [
     "/usr",
     "/bin",

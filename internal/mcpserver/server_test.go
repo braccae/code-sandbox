@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/braccae/code-sandbox/internal/auth"
 	"github.com/braccae/code-sandbox/internal/config"
 	"github.com/braccae/code-sandbox/internal/jobs"
+	"github.com/braccae/code-sandbox/internal/lsp"
 	"github.com/braccae/code-sandbox/internal/workspace"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -126,6 +128,11 @@ func TestMCPServerAuthAndToolFlow(t *testing.T) {
 			t.Fatalf("missing required tool %q", name)
 		}
 	}
+	for _, lspTool := range []string{"lsp_diagnostics", "lsp_hover", "lsp_definition", "lsp_references", "lsp_symbols"} {
+		if gotTools[lspTool] {
+			t.Fatalf("LSP tool %q must not be registered when LSP is disabled", lspTool)
+		}
+	}
 
 	// 4. Exercise workspace + file tools over MCP.
 	callTool := func(name string, args map[string]any) *mcp.CallToolResult {
@@ -159,6 +166,105 @@ func TestMCPServerAuthAndToolFlow(t *testing.T) {
 	for _, action := range []string{"workspace_create", "write_file", "read_file"} {
 		if !strings.Contains(string(auditData), `"action":"`+action+`"`) {
 			t.Fatalf("audit.jsonl missing %q:\n%s", action, string(auditData))
+		}
+	}
+}
+
+func TestMCPServerLSPToolsRegistrationAndAnnotations(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(stateDir, "origin.token")
+	if err := os.WriteFile(tokenFile, []byte(tok+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		ListenAddr:     "127.0.0.1:8787",
+		TokenFile:      tokenFile,
+		StateDir:       stateDir,
+		WorkspacesDir:  filepath.Join(tmp, "workspaces"),
+		CacheDir:       filepath.Join(tmp, "cache"),
+		JSONResponse:   true,
+		DefaultProfile: "default",
+		Profiles: map[string]config.ProfileConfig{
+			"default": {Runtime: config.RuntimeHost},
+		},
+		LSP: &config.LSPConfig{
+			Enabled: true,
+		},
+	}
+	if err := cfg.ApplyDefaultsAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	auditor, err := audit.NewLogger(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsMgr, err := workspace.NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobMgr, err := jobs.NewManager(cfg, wsMgr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lspMgr, err := lsp.NewManager(cfg, wsMgr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lspMgr.Close()
+	lspMgr.SetLauncher(func(_ *config.Config, _ *workspace.Metadata, _ config.ProfileConfig, _ []string) (*exec.Cmd, error) {
+		return nil, os.ErrNotExist
+	})
+
+	srv, err := New(cfg, tok, wsMgr, jobMgr, auditor, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.SetLSPManager(lspMgr)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	httpClient := &http.Client{
+		Transport: &bearerRoundTripper{token: tok, base: http.DefaultTransport},
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.1.0"}, nil)
+	ctx := context.Background()
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:   ts.URL + "/mcp",
+		HTTPClient: httpClient,
+	}, nil)
+	if err != nil {
+		t.Fatalf("MCP Connect: %v", err)
+	}
+	defer session.Close()
+
+	toolsRes, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	byName := make(map[string]*mcp.Tool, len(toolsRes.Tools))
+	for _, tool := range toolsRes.Tools {
+		byName[tool.Name] = tool
+	}
+	for _, name := range []string{"lsp_diagnostics", "lsp_hover", "lsp_definition", "lsp_references", "lsp_symbols"} {
+		tool, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing LSP tool %q", name)
+		}
+		if tool.InputSchema == nil {
+			t.Fatalf("LSP tool %q missing InputSchema", name)
+		}
+		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
+			t.Fatalf("LSP tool %q must declare ReadOnlyHint=true, got %+v", name, tool.Annotations)
 		}
 	}
 }

@@ -228,3 +228,118 @@ func TestSecretEnvKeysNeverInArgsOrSpecEnv(t *testing.T) {
 		t.Fatalf("expected podman --env DB_PASS (name only), got %v", podmanSpec.Args)
 	}
 }
+
+func TestBuildLSPCommandSecurity(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := &config.Config{
+		ListenAddr:     "127.0.0.1:8787",
+		TokenFile:      filepath.Join(tmp, "state", "token"),
+		StateDir:       filepath.Join(tmp, "state"),
+		WorkspacesDir:  filepath.Join(tmp, "workspaces"),
+		CacheDir:       filepath.Join(tmp, "cache"),
+		BwrapPath:      "/nonexistent/bwrap",
+		PodmanPath:     "/bin/true",
+		EnablePodman:   true,
+		DefaultProfile: "host",
+		OpenBao: &config.OpenBaoConfig{
+			Enabled:      true,
+			Address:      "https://openbao.internal:8200",
+			RoleIDFile:   filepath.Join(tmp, "openbao", "role_id"),
+			SecretIDFile: filepath.Join(tmp, "openbao", "secret_id"),
+		},
+		Profiles: map[string]config.ProfileConfig{
+			"host": {
+				Runtime:         config.RuntimeHost,
+				AllowedCommands: []string{"git"}, // LSP must not be blocked by user command allowlist
+				ExtraEnv: map[string]string{
+					"SAFE_FLAG": "1",
+					"DB_PASS":   "should-be-filtered",
+				},
+				SecretBindings: []config.SecretBinding{
+					{Env: "DB_PASS", Kind: config.SecretKindDatabase, Role: "ro", Field: "password"},
+				},
+			},
+			"ctr": {
+				Runtime: config.RuntimePodman,
+				Image:   "docker.io/library/ubuntu:24.04",
+			},
+		},
+	}
+	if err := cfg.ApplyDefaultsAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+
+	wsHost := &workspace.Metadata{
+		Name:    "ws1",
+		Profile: "host",
+		WorkDir: filepath.Join(cfg.WorkspacesDir, "ws1", "work"),
+		HomeDir: filepath.Join(cfg.WorkspacesDir, "ws1", "home"),
+		TmpDir:  filepath.Join(cfg.WorkspacesDir, "ws1", "tmp"),
+	}
+	wsPodman := &workspace.Metadata{
+		Name:    "ws2",
+		Profile: "ctr",
+		WorkDir: filepath.Join(cfg.WorkspacesDir, "ws2", "work"),
+		HomeDir: filepath.Join(cfg.WorkspacesDir, "ws2", "home"),
+		TmpDir:  filepath.Join(cfg.WorkspacesDir, "ws2", "tmp"),
+	}
+
+	// 1. Podman runtime must return a clear unsupported error.
+	if _, err := BuildLSPCommand(cfg, wsPodman, cfg.Profiles["ctr"], []string{"/bin/true"}); err == nil || !strings.Contains(err.Error(), "host-runtime") {
+		t.Fatalf("expected host-runtime unsupported error for podman, got %v", err)
+	}
+
+	// 2. Missing bwrap must fail closed.
+	if _, err := BuildLSPCommand(cfg, wsHost, cfg.Profiles["host"], []string{"/bin/true"}); err == nil || !strings.Contains(err.Error(), "fail-closed") {
+		t.Fatalf("expected fail-closed error when bwrap missing, got %v", err)
+	}
+
+	// 3. Missing LSP binary must fail closed.
+	cfg.BwrapPath = "/bin/true"
+	if _, err := BuildLSPCommand(cfg, wsHost, cfg.Profiles["host"], []string{"nonexistent-lsp-server-xyz", "--stdio"}); err == nil || !strings.Contains(err.Error(), "fail-closed") {
+		t.Fatalf("expected fail-closed error when LSP command missing, got %v", err)
+	}
+
+	// 4. Valid bwrap LSP command construction and isolation checks.
+	spec, err := BuildLSPCommand(cfg, wsHost, cfg.Profiles["host"], []string{"/bin/true", "--stdio"})
+	if err != nil {
+		t.Fatalf("BuildLSPCommand: %v", err)
+	}
+	if len(spec.Env) != 0 {
+		t.Fatalf("expected empty parent env, got %v", spec.Env)
+	}
+	for _, flag := range []string{"--unshare-pid", "--unshare-ipc", "--unshare-uts", "--new-session", "--die-with-parent", "--clearenv", "--proc", "--dev"} {
+		if !slices.Contains(spec.Args, flag) {
+			t.Fatalf("missing required bwrap flag %q in %v", flag, spec.Args)
+		}
+	}
+	// Verify private tmpfs /tmp and /home/sandbox and workspace bind.
+	hasPrivateTmp := false
+	hasPrivateHome := false
+	hasWorkspaceBind := false
+	for i := 0; i < len(spec.Args)-1; i++ {
+		if spec.Args[i] == "--tmpfs" && spec.Args[i+1] == "/tmp" {
+			hasPrivateTmp = true
+		}
+		if spec.Args[i] == "--tmpfs" && spec.Args[i+1] == "/home/sandbox" {
+			hasPrivateHome = true
+		}
+		if i+2 < len(spec.Args) && spec.Args[i] == "--bind" && spec.Args[i+1] == wsHost.WorkDir && spec.Args[i+2] == "/workspace" {
+			hasWorkspaceBind = true
+		}
+	}
+	if !hasPrivateTmp || !hasPrivateHome || !hasWorkspaceBind {
+		t.Fatalf("missing expected mounts (tmp=%v home=%v ws=%v) in %v", hasPrivateTmp, hasPrivateHome, hasWorkspaceBind, spec.Args)
+	}
+
+	// Verify no state_dir, token_file, openbao creds, workspace home/tmp, or secret bindings appear in args.
+	joined := strings.Join(spec.Args, " ")
+	for _, forbidden := range []string{cfg.StateDir, cfg.TokenFile, cfg.OpenBao.RoleIDFile, cfg.OpenBao.SecretIDFile, wsHost.HomeDir, wsHost.TmpDir, "DB_PASS"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("LSP bwrap args must not contain %q: %v", forbidden, spec.Args)
+		}
+	}
+	if !slices.Contains(spec.Args, "SAFE_FLAG") {
+		t.Fatalf("expected non-secret ExtraEnv SAFE_FLAG in args: %v", spec.Args)
+	}
+}
