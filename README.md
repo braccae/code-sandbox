@@ -73,8 +73,9 @@ using a Podman profile, and pre-pull the pinned container image as `sandbox`.
 ### Manual / Development Install
 
 The unit expects the binary at `/usr/bin/sandbox-mcp`. For a non-image install,
-create the `sandbox` user and the directories from
-`deploy/tmpfiles/sandbox-mcp.conf`, install the binary there (or override
+create the `sandbox` user and the `var` directories from
+`deploy/tmpfiles/sandbox-mcp.conf` (the unit's `RuntimeDirectory=sandbox-mcp`
+creates `/run/sandbox-mcp` at boot), install the binary there (or override
 `ExecStart` to the binary path), install `deploy/config.example.json` as
 `/etc/sandbox-mcp/config.json` (mode 0640) and the unit under
 `/etc/systemd/system/`, then run `systemctl daemon-reload && systemctl enable

@@ -26,6 +26,9 @@ KillMode=process
 # - Do NOT set ProtectKernelTunables=yes: it prevents bwrap from mounting its
 #   fresh procfs (EPERM).
 PrivateTmp=yes
+# Writable, boot-cleared runtime dir for rootless Podman's runroot/pause state.
+RuntimeDirectory=sandbox-mcp
+RuntimeDirectoryMode=0700
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/sandbox-mcp /var/cache/sandbox-mcp
@@ -40,7 +43,7 @@ UMask=0077
 # rootless Podman works under ProtectHome=yes and the service's mount sandbox.
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=HOME=/var/lib/sandbox-mcp/home
-Environment=XDG_RUNTIME_DIR=/var/lib/sandbox-mcp/run
+Environment=XDG_RUNTIME_DIR=/run/sandbox-mcp
 
 [Install]
 WantedBy=multi-user.target
