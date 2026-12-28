@@ -77,6 +77,23 @@ can update independently of the OS (see the Cloudflare runbook).
 For a fresh VM, provision `/etc/subuid` and `/etc/subgid` for `sandbox` before
 using a Podman profile, and pre-pull the pinned container image as `sandbox`.
 
+### Baked Language Tooling
+
+The image carries toolchains for agents and remote IDE sessions:
+
+- **Language servers:** basedpyright, typescript-language-server, bash-language-server, yaml-language-server, vscode-json-language-server (plus CSS/HTML/Markdown servers from vscode-langservers-extracted), gopls (configure as the `go` LSP override), and ruff.
+- **Linters/formatters:** ruff, basedpyright, eslint, prettier, biome, shellcheck, yamllint, markdownlint-cli2, actionlint, staticcheck.
+- **Structural tools:** tree-sitter CLI and ast-grep (`ast-grep`; its `sg` shim is deliberately removed so it does not shadow shadow-utils `sg`).
+- **Toolchains:** Go 1.27 and the existing uv/Python, Node/pnpm, and git toolchains.
+
+Enable the MCP LSP tools in `/etc/sandbox-mcp/config.json` with `"lsp": {"enabled": true, ...}`. They are read-only semantic helpers alongside `run_command` for linters/formatters.
+
+### Pair Programming with VS Code or Zed
+
+Connect to the VM over SSH as the unprivileged `sandbox` user and open a
+workspace's `work/` directory; VS Code Remote-SSH and Zed remote development
+share the same files with the AI. See [Pairing with VS Code or Zed](docs/pairing.md).
+
 ### Manual / Development Install
 
 The unit expects the binary at `/usr/bin/sandbox-mcp`. For a non-image install,
@@ -95,5 +112,6 @@ bubblewrap applies no-new-privileges to each sandboxed command itself.
 
 - [Cloudflare MCP Portal, Access, and Tunnel Runbook](docs/cloudflare-mcp-runbook.md)
 - [Admin CLI, Import/Export, and Profiles Guide](docs/admin-workflow.md)
+- [Pairing with VS Code or Zed](docs/pairing.md)
 - [Example Configuration](deploy/config.example.json)
 - [Systemd Unit](deploy/systemd/sandbox-mcp.service)
