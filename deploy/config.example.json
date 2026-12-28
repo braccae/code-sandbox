@@ -28,6 +28,7 @@
     "/etc/ssl",
     "/etc/ca-certificates",
     "/etc/pki",
+    "/etc/crypto-policies",
     "/etc/ld.so.cache",
     "/etc/ld.so.conf",
     "/etc/ld.so.conf.d",
@@ -49,7 +50,7 @@
   "default_profile": "default",
   "profiles": {
     "default": {
-      "description": "Host-native bubblewrap sandbox with baked Python (uv), Node (pnpm), and git toolchains",
+      "description": "Host-native bubblewrap sandbox with baked Python (uv), Node (npm), and git toolchains",
       "runtime": "host",
       "path_env": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
       "shared_caches": ["uv", "pnpm"],

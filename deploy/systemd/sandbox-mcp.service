@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 User=sandbox
 Group=sandbox
-ExecStart=/usr/local/bin/sandbox-mcp serve --config /etc/sandbox-mcp/config.json
+ExecStart=/var/lib/sandbox-mcp/bin/sandbox-mcp serve --config /etc/sandbox-mcp/config.json
 Restart=on-failure
 RestartSec=3
 
@@ -22,7 +22,8 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/sandbox-mcp /var/cache/sandbox-mcp
-ProtectKernelTunables=yes
+# ProtectKernelTunables=yes must stay off: it makes the existing /proc mount
+# unsuitable as a base for bwrap's fresh procfs, so bwrap fails with EPERM.
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 LockPersonality=yes

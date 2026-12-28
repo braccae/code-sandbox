@@ -9,7 +9,7 @@ All administrative operations run as the `sandbox` user (or root only when insta
 Generates a 256-bit cryptographically random base64url token and writes it with mode `0600`:
 
 ```sh
-sudo -u sandbox /usr/local/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/state/origin-bearer.token
+sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/state/origin-bearer.token
 ```
 
 ### Validate Configuration
@@ -17,7 +17,7 @@ sudo -u sandbox /usr/local/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/
 Verifies JSON schema (rejecting unknown fields), loopback bind address, non-overlapping directories, profile definitions, and token file permissions/length:
 
 ```sh
-sudo -u sandbox /usr/local/bin/sandbox-mcp validate-config --config /etc/sandbox-mcp/config.json
+sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp validate-config --config /etc/sandbox-mcp/config.json
 ```
 
 ### Export a Workspace
@@ -25,7 +25,7 @@ sudo -u sandbox /usr/local/bin/sandbox-mcp validate-config --config /etc/sandbox
 Exports `<workspaces_dir>/<name>/work` into a `.tar.gz` archive using `os.Root` (symlinks are skipped):
 
 ```sh
-sudo -u sandbox /usr/local/bin/sandbox-mcp workspace-export \
+sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp workspace-export \
   --config /etc/sandbox-mcp/config.json \
   --workspace my-project \
   --out /tmp/my-project.tar.gz
@@ -36,7 +36,7 @@ sudo -u sandbox /usr/local/bin/sandbox-mcp workspace-export \
 Imports a `.tar.gz` archive into `<workspaces_dir>/<name>/work`, creating the workspace if it does not already exist. Path traversal entries (`..`, absolute paths) and non-regular entries (symlinks, hardlinks, device nodes) are rejected:
 
 ```sh
-sudo -u sandbox /usr/local/bin/sandbox-mcp workspace-import \
+sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp workspace-import \
   --config /etc/sandbox-mcp/config.json \
   --workspace my-project \
   --profile default \
@@ -57,7 +57,9 @@ Profiles are defined solely by the administrator in `config.json` under `profile
 
 ## Optional Opt-In Rootless Podman Profile
 
-Host-native Bubblewrap is the default for Python (`uv`), Node (`pnpm`), Go, and `git` workloads. Only enable rootless Podman when a workflow genuinely requires a separate base OS userland or fake-root package installation:
+Host-native Bubblewrap is the default for Python (`uv`), Node (`npm`), Go, and `git` workloads. The current `alma-dx` image ships Node/npm but not standalone `pnpm`/`corepack`; projects can still use pnpm with `npm exec --yes pnpm@<version> -- ...` (the profile already sets `PNPM_STORE_DIR=/cache/pnpm`), or pnpm can be baked into the bootc image.
+
+Only enable rootless Podman when a workflow genuinely requires a separate base OS userland or fake-root package installation:
 
 1. Configure subuid/subgid mappings for the `sandbox` user (`/etc/subuid`, `/etc/subgid`) and pre-pull a single pinned base image as the `sandbox` user (`sudo -u sandbox podman pull docker.io/library/ubuntu:24.04`).
 2. Set `"enable_podman": true` in `config.json`.
@@ -84,3 +86,5 @@ Security invariants for Podman profiles:
 - Invoked strictly as rootless `sandbox` user (never rootful Podman, never `--privileged`, always `--cap-drop=ALL` and `--security-opt=no-new-privileges`).
 - Models cannot choose images or run `podman build`.
 - The Podman socket is never mounted into host-native `bwrap` jobs or containers.
+
+The provided hardened systemd unit enables `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, and `ProtectHome=yes`. Rootless Podman may need these relaxed via a unit drop-in (setuid `newuidmap`/`newgidmap` and `/run/user` access) before a Podman profile will run; validate the profile after adding the drop-in.

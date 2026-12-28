@@ -50,22 +50,28 @@ The static binary is written to `bin/sandbox-mcp`.
 
 ## Installation Summary (Linux VM)
 
-1. Create the unprivileged `sandbox` user and directories:
+1. Create the unprivileged `sandbox` user and directories. `/usr` is read-only
+   on bootc, so the binary lives under the writable state tree:
    ```sh
-   sudo useradd --system --create-home --shell /usr/sbin/nologin sandbox
+   sudo useradd --system --home-dir /var/lib/sandbox-mcp --no-create-home --shell /usr/sbin/nologin sandbox
+   sudo install -d -o root -g root -m 0755 /var/lib/sandbox-mcp /var/lib/sandbox-mcp/bin
    sudo install -d -o sandbox -g sandbox -m 0700 /var/lib/sandbox-mcp/state /var/lib/sandbox-mcp/workspaces /var/cache/sandbox-mcp
    sudo install -d -o root -g sandbox -m 0750 /etc/sandbox-mcp
    ```
-2. Install the static binary, example config, and systemd unit:
+2. Install the static binary, example config, and systemd unit. On SELinux
+   hosts, label the binary `bin_t` so systemd can execute it:
    ```sh
-   sudo install -m 0755 bin/sandbox-mcp /usr/local/bin/sandbox-mcp
+   sudo install -m 0755 bin/sandbox-mcp /var/lib/sandbox-mcp/bin/sandbox-mcp
+   sudo chcon -t bin_t /var/lib/sandbox-mcp/bin/sandbox-mcp   # SELinux hosts
    sudo install -o root -g sandbox -m 0640 deploy/config.example.json /etc/sandbox-mcp/config.json
    sudo install -m 0644 deploy/systemd/sandbox-mcp.service /etc/systemd/system/sandbox-mcp.service
    ```
+   The unit deliberately does **not** set `ProtectKernelTunables=yes`:
+   that hardening option prevents bubblewrap from mounting its fresh procfs.
 3. Generate the high-entropy origin bearer token as `sandbox`:
    ```sh
-   sudo -u sandbox /usr/local/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/state/origin-bearer.token
-   sudo -u sandbox /usr/local/bin/sandbox-mcp validate-config --config /etc/sandbox-mcp/config.json
+   sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/state/origin-bearer.token
+   sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp validate-config --config /etc/sandbox-mcp/config.json
    ```
 4. Enable and start the service:
    ```sh

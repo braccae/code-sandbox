@@ -96,7 +96,7 @@ Cloudflare MCP Portal enforces a **60-second upstream timeout** on individual to
 
 1. Generate a new token into a temporary file owned by `sandbox` (`0600`), then atomically move it over `origin-bearer.token`:
    ```sh
-   sudo -u sandbox /usr/local/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/state/origin-bearer.token.new
+   sudo -u sandbox /var/lib/sandbox-mcp/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/state/origin-bearer.token.new
    sudo -u sandbox mv /var/lib/sandbox-mcp/state/origin-bearer.token.new /var/lib/sandbox-mcp/state/origin-bearer.token
    ```
 2. Update the `Authorization: Bearer ...` custom header in Cloudflare MCP Portal.
