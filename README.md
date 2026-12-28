@@ -90,7 +90,8 @@ Enable the MCP LSP tools in `/etc/sandbox-mcp/config.json` with `"lsp": {"enable
 
 ### Pair Programming with VS Code or Zed
 
-Connect to the VM over SSH as the unprivileged `sandbox` user and open a
+Connect to the VM over SSH as the unprivileged `sandbox` user using an
+OpenBao-signed SSH user certificate with principal `sandbox`, and open a
 workspace's `work/` directory; VS Code Remote-SSH and Zed remote development
 share the same files with the AI. See [Pairing with VS Code or Zed](docs/pairing.md).
 

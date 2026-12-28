@@ -9,16 +9,21 @@ tool calls and vice versa.
 
 The VM is already configured. To reproduce on a new VM:
 
+SSH access uses the homelab OpenBao SSH user CA; there is no static
+`authorized_keys` entry for `sandbox`.
+
 ```sh
-# Allow root-managed per-user authorized_keys in addition to ~/.ssh/authorized_keys.
-sudo install -m 0644 deploy/pairing/30-sandbox-authorized-keys.conf \
-  /etc/ssh/sshd_config.d/30-sandbox-authorized-keys.conf
-sudo install -d -o root -g root -m 0755 /etc/ssh/authorized_keys
-sudo install -o root -g root -m 0644 ~/.ssh/authorized_keys \
-  /etc/ssh/authorized_keys/sandbox
+# Fetch the public OpenBao SSH user CA (or copy /etc/ssh/openbao_user_ca.pub
+# from another enrolled host) into the VM.
+sudo install -o root -g root -m 0644 deploy/pairing/60-openbao-user-ca.conf \
+  /etc/ssh/sshd_config.d/60-openbao-user-ca.conf
+# /etc/ssh/openbao_user_ca.pub must contain the public key from:
+#   bao read -field=public_key ssh-client-signer/config/ca
+sudo test -s /etc/ssh/openbao_user_ca.pub
 
 # Give the unprivileged service account a login shell for remote IDE servers.
-# Password authentication stays disabled; only the authorized key is accepted.
+# Password authentication stays disabled; login requires a certificate signed by
+# the OpenBao SSH user CA with principal "sandbox".
 sudo usermod -s /bin/bash sandbox
 sudo sshd -t && sudo systemctl reload sshd
 ```
@@ -27,18 +32,32 @@ The `sandbox` user has no sudo, is not in `wheel`, and runs the remote editor
 server outside the AI's bubblewrap sandbox. The editor therefore has the same
 unprivileged host access as the service, including read access to the runtime
 OpenBao AppRole files and MCP state. That is intentional for the owner's
-pair-programming account; do not share the SSH key or expose SSH beyond the
+pair-programming account; protect the signing token and expose SSH only on the
 trusted network.
 
-## SSH config
+## OpenBao SSH certificate and SSH config
 
-Add to `~/.ssh/config` on the workstation (adjust the address if DHCP moves):
+Create a dedicated workstation key for pairing and sign it with the
+`homelab-user` SSH role for principal `sandbox`:
+
+```sh
+ssh-keygen -t ed25519 -f ~/.ssh/code-sandbox -N ''
+# Use an OpenBao token that can update ssh-client-signer/sign/homelab-user.
+bao write -field=signed_key ssh-client-signer/sign/homelab-user \
+  public_key="$(cat ~/.ssh/code-sandbox.pub)" \
+  valid_principals=sandbox ttl=8h > ~/.ssh/code-sandbox-cert.pub
+```
+
+The role allows a maximum TTL of 8 hours, so re-sign the key when the
+certificate expires. Add to `~/.ssh/config` on the workstation (adjust the
+address if DHCP moves):
 
 ```sshconfig
 Host code-sandbox
     HostName 10.8.10.29
     User sandbox
-    IdentityFile ~/.ssh/homelab-key
+    IdentityFile ~/.ssh/code-sandbox
+    CertificateFile ~/.ssh/code-sandbox-cert.pub
 ```
 
 Confirm:
