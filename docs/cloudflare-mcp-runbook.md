@@ -66,6 +66,10 @@ sudo -u cloudflared env HOME=/var/lib/cloudflared XDG_RUNTIME_DIR="/run/user/${U
   systemctl --user daemon-reload
 sudo -u cloudflared env HOME=/var/lib/cloudflared XDG_RUNTIME_DIR="/run/user/${UID_C}" \
   systemctl --user start cloudflared.service
+
+# Let the connector update independently of the bootc OS image.
+sudo -u cloudflared env HOME=/var/lib/cloudflared XDG_RUNTIME_DIR="/run/user/${UID_C}" \
+  systemctl --user enable --now podman-auto-update.timer
 ```
 
 The Quadlet runs as the unprivileged `cloudflared` user, never root; it only sees the tunnel token via `TUNNEL_TOKEN` and cannot read `/var/lib/sandbox-mcp`. Verify both layers reject unauthenticated access:
