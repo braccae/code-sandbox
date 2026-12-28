@@ -82,6 +82,11 @@ func buildPodmanCommand(cfg *config.Config, ws *workspace.Metadata, prof config.
 	for k, v := range req.Env {
 		envMap[k] = v
 	}
+	secretKeys := make([]string, 0, len(req.SecretEnvKeys))
+	for _, k := range req.SecretEnvKeys {
+		delete(envMap, k)
+		secretKeys = append(secretKeys, k)
+	}
 
 	envKeys := make([]string, 0, len(envMap))
 	for k := range envMap {
@@ -90,6 +95,12 @@ func buildPodmanCommand(cfg *config.Config, ws *workspace.Metadata, prof config.
 	sort.Strings(envKeys)
 	for _, k := range envKeys {
 		args = append(args, "--env", k+"="+envMap[k])
+	}
+	// Pass secret env var names only (no values on command line); podman reads their
+	// values from the supervisor-supplied process environment.
+	sort.Strings(secretKeys)
+	for _, k := range secretKeys {
+		args = append(args, "--env", k)
 	}
 
 	args = append(args, prof.Image)

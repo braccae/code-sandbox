@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -8,10 +9,42 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/braccae/code-sandbox/internal/config"
 )
+
+const maxSecretEnvBytes = 256 * 1024
+
+// ReadSecretEnv decodes an ephemeral secret env map passed over an inherited pipe.
+func ReadSecretEnv(r io.Reader) (map[string]string, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxSecretEnvBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read secret env: %w", err)
+	}
+	if len(data) > maxSecretEnvBytes {
+		return nil, errors.New("secret env payload exceeds size limit")
+	}
+	if len(data) == 0 {
+		return nil, nil
+	}
+	var env map[string]string
+	if err := json.Unmarshal(data, &env); err != nil {
+		return nil, errors.New("decode secret env: invalid JSON payload")
+	}
+	for i := range data {
+		data[i] = 0
+	}
+	for k := range env {
+		if err := config.ValidateEnvKey(k); err != nil {
+			return nil, err
+		}
+	}
+	return env, nil
+}
 
 // cappedFileWriter writes up to maxBytes into f and drops any excess while recording truncation.
 type cappedFileWriter struct {
@@ -54,6 +87,12 @@ func (w *cappedFileWriter) stats() (int64, bool) {
 // It is invoked as `sandbox-mcp exec-job --job-dir <path>` in its own session (Setsid: true),
 // allowing jobs to survive HTTP request return and sandbox-mcp service restarts.
 func RunSupervisor(jobDir string) error {
+	return RunSupervisorWithSecrets(jobDir, nil)
+}
+
+// RunSupervisorWithSecrets executes a detached job, injecting ephemeral secretEnv only into
+// the child process environment (never persisted to spec.json, meta.json, or logs).
+func RunSupervisorWithSecrets(jobDir string, secretEnv map[string]string) error {
 	specPath := filepath.Join(jobDir, "spec.json")
 	metaPath := filepath.Join(jobDir, "meta.json")
 
@@ -101,7 +140,18 @@ func RunSupervisor(jobDir string) error {
 	errWriter := &cappedFileWriter{f: stderrFile, maxBytes: maxOut}
 
 	cmd := exec.Command(spec.Command.Path, spec.Command.Args...)
-	cmd.Env = spec.Command.Env
+	env := append([]string{}, spec.Command.Env...)
+	if len(secretEnv) > 0 {
+		keys := make([]string, 0, len(secretEnv))
+		for k := range secretEnv {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			env = append(env, k+"="+secretEnv[k])
+		}
+	}
+	cmd.Env = env
 	cmd.Stdin = nil
 	cmd.Stdout = outWriter
 	cmd.Stderr = errWriter
@@ -110,9 +160,13 @@ func RunSupervisor(jobDir string) error {
 		Setpgid: true,
 	}
 
-	if err := cmd.Start(); err != nil {
+	startErr := cmd.Start()
+	// Drop ephemeral secret strings from supervisor memory immediately after exec.
+	clear(secretEnv)
+	clear(cmd.Env)
+	if startErr != nil {
 		// Fail closed: never attempt a direct unsandboxed fallback.
-		return failMeta(metaPath, &meta, fmt.Errorf("start sandboxed command failed (fail-closed): %w", err))
+		return failMeta(metaPath, &meta, fmt.Errorf("start sandboxed command failed (fail-closed): %w", startErr))
 	}
 
 	waitCh := make(chan error, 1)

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -15,10 +14,11 @@ import (
 
 // CommandRequest describes a command to run inside a workspace sandbox.
 type CommandRequest struct {
-	Command string            `json:"command,omitempty"` // Shell command string (run via /bin/sh -c)
-	Argv    []string          `json:"argv,omitempty"`    // Direct argv (alternative to Command)
-	Workdir string            `json:"workdir,omitempty"` // Relative subdir inside /workspace (optional)
-	Env     map[string]string `json:"env,omitempty"`     // Optional user env vars (filtered)
+	Command       string            `json:"command,omitempty"` // Shell command string (run via /bin/sh -c)
+	Argv          []string          `json:"argv,omitempty"`    // Direct argv (alternative to Command)
+	Workdir       string            `json:"workdir,omitempty"` // Relative subdir inside /workspace (optional)
+	Env           map[string]string `json:"env,omitempty"`     // Optional user env vars (filtered)
+	SecretEnvKeys []string          `json:"-"`                 // Ephemeral secret env var names (values never placed in args or spec.json)
 }
 
 // CommandSpec is the concrete executable + argv + env built by a sandbox runtime.
@@ -26,27 +26,6 @@ type CommandSpec struct {
 	Path string   `json:"path"`
 	Args []string `json:"args"`
 	Env  []string `json:"env"`
-}
-
-var envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
-
-// blockedUserEnvKeys cannot be overridden by callers via run_command.env.
-var blockedUserEnvKeys = map[string]bool{
-	"PATH":             true,
-	"HOME":             true,
-	"TMPDIR":           true,
-	"TEMP":             true,
-	"TMP":              true,
-	"USER":             true,
-	"LOGNAME":          true,
-	"SHELL":            true,
-	"IFS":              true,
-	"ENV":              true,
-	"BASH_ENV":         true,
-	"UV_CACHE_DIR":     true,
-	"PNPM_STORE_DIR":   true,
-	"XDG_RUNTIME_DIR":  true,
-	"DBUS_SESSION_BUS": true,
 }
 
 // ValidateCommandRequest checks command/argv, workdir, allowed_commands, and env keys.
@@ -92,13 +71,23 @@ func ValidateCommandRequest(req CommandRequest, prof config.ProfileConfig) (stri
 		relWorkdir = clean
 	}
 
+	reservedSecrets := make(map[string]bool, len(prof.SecretBindings))
+	for _, b := range prof.SecretBindings {
+		reservedSecrets[b.Env] = true
+	}
+
 	for k := range req.Env {
-		if !envKeyRe.MatchString(k) {
-			return "", fmt.Errorf("invalid env variable name %q", k)
+		if err := config.ValidateEnvKey(k); err != nil {
+			return "", err
 		}
-		upper := strings.ToUpper(k)
-		if blockedUserEnvKeys[upper] || strings.HasPrefix(upper, "LD_") || strings.HasPrefix(upper, "DYLD_") {
-			return "", fmt.Errorf("env variable %q is not permitted", k)
+		if reservedSecrets[k] {
+			return "", fmt.Errorf("env variable %q is reserved by profile secret_bindings", k)
+		}
+	}
+
+	for _, k := range req.SecretEnvKeys {
+		if err := config.ValidateEnvKey(k); err != nil {
+			return "", err
 		}
 	}
 
@@ -136,11 +125,19 @@ func buildBwrapCommand(cfg *config.Config, ws *workspace.Metadata, prof config.P
 		"--hostname", "sandbox",
 		"--new-session",
 		"--die-with-parent",
-		"--clearenv",
+	}
+	// When no ephemeral secrets are injected, pass --clearenv as defense in depth.
+	// When secrets are injected, the supervisor passes ONLY the ephemeral secret
+	// KEY=VALUE pairs in bwrap's exec.Cmd.Env (no parent env), so omitting --clearenv
+	// lets bwrap forward them without placing secret values on the command line.
+	if len(req.SecretEnvKeys) == 0 {
+		args = append(args, "--clearenv")
+	}
+	args = append(args,
 		"--proc", "/proc",
 		"--dev", "/dev",
 		"--tmpfs", "/dev/shm",
-	}
+	)
 
 	// Bind curated read-only host system paths (only those that exist on host).
 	seenRO := make(map[string]bool)
@@ -217,6 +214,9 @@ func buildBwrapCommand(cfg *config.Config, ws *workspace.Metadata, prof config.P
 	}
 	for k, v := range req.Env {
 		envMap[k] = v
+	}
+	for _, k := range req.SecretEnvKeys {
+		delete(envMap, k)
 	}
 
 	envKeys := make([]string, 0, len(envMap))

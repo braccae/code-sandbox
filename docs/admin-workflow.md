@@ -89,3 +89,136 @@ Security invariants for Podman profiles:
 - The Podman socket is never mounted into host-native `bwrap` jobs or containers.
 
 The provided systemd unit supports this by keeping `RestrictSUIDSGID=yes` and `ProtectHome=yes`, while leaving `NoNewPrivileges` unset and setting writable `HOME` and `XDG_RUNTIME_DIR` paths under `/var/lib/sandbox-mcp`. Configure `/etc/subuid` and `/etc/subgid` for `sandbox`, pre-pull the pinned image as `sandbox`, and validate the Podman profile before relying on it.
+
+## Optional OpenBao Ephemeral Secret Injection
+
+`sandbox-mcp` supports optional OpenBao-backed ephemeral secret injection so sandbox jobs can consume short-lived credentials without static secrets in workspace files or `config.json`. It is disabled by default (`openbao.enabled: false`); when disabled or when a profile has no `secret_bindings`, job execution is unchanged.
+
+### Runtime Credential Files (Never Baked)
+
+Provision AppRole credentials and the optional CA certificate on the host as runtime files readable only by `sandbox`:
+
+- `/var/lib/sandbox-mcp/openbao/role_id` (`0600`, `sandbox:sandbox`)
+- `/var/lib/sandbox-mcp/openbao/secret_id` (`0600`, `sandbox:sandbox`)
+- `/etc/sandbox-mcp/openbao-ca.crt` (optional PEM CA bundle, `0640`, `root:sandbox`)
+
+`deploy/tmpfiles/sandbox-mcp.conf` creates `/var/lib/sandbox-mcp/openbao` (`0700 sandbox:sandbox`). `config.go` rejects any `ro_system_paths`, `ro_etc_files`, or `extra_ro_paths` entry that overlaps `role_id_file` or `secret_id_file`, so AppRole credentials are never mounted into sandboxes.
+
+### Configuration & Secret Binding Shapes
+
+Only administrators can define `secret_bindings` on a profile; models cannot supply arbitrary OpenBao paths, roles, or TTLs, and cannot override a bound env var via `run_command.env`.
+
+Supported binding `kind` values:
+
+- `"kv"`: Reads a KV v2 field from `GET /v1/<mount>/data/<path>` (default `mount`: `"secret"`, optional `version`).
+- `"database"`: Fetches dynamic credentials from `GET /v1/<mount>/creds/<role>` (default `mount`: `"database"`), injecting `field` (`"username"` or `"password"`). Multiple bindings referencing the same `(mount, role)` in one profile share a single OpenBao call and lease per job.
+- `"token"`: Creates a short-lived child token via `POST /v1/auth/token/create/<token_role>` with `ttl_seconds` (defaults to `openbao.default_token_ttl_seconds`, bounded by `openbao.max_lease_seconds`).
+
+Each binding also supports:
+- `env`: target environment variable name (blocked names such as `PATH`, `HOME`, `TMPDIR`, `LD_*`, `DYLD_*`, `BASH_ENV` are rejected).
+- `required`: boolean (default `true`). If `true`, any fetch failure or lease-bound violation fails the job closed before launch and revokes any leases/tokens already acquired for that job. If `false`, a fetch failure logs a warning and skips injecting that variable.
+
+Example configuration snippet:
+
+```json
+"openbao": {
+  "enabled": true,
+  "address": "https://openbao.example.internal:8200",
+  "ca_cert": "/etc/sandbox-mcp/openbao-ca.crt",
+  "role_id_file": "/var/lib/sandbox-mcp/openbao/role_id",
+  "secret_id_file": "/var/lib/sandbox-mcp/openbao/secret_id",
+  "approle_mount": "approle",
+  "request_timeout_seconds": 10,
+  "max_lease_seconds": 600,
+  "default_token_ttl_seconds": 300,
+  "renew_before_seconds": 60
+},
+"profiles": {
+  "db-and-api": {
+    "description": "Host-native sandbox with ephemeral DB creds, KV API key, and short-lived OpenBao token",
+    "runtime": "host",
+    "shared_caches": ["uv", "pnpm"],
+    "secret_bindings": [
+      {
+        "env": "APP_API_KEY",
+        "kind": "kv",
+        "mount": "secret",
+        "path": "sandbox/app",
+        "field": "api_key"
+      },
+      {
+        "env": "DB_USER",
+        "kind": "database",
+        "mount": "database",
+        "role": "sandbox-readonly",
+        "field": "username"
+      },
+      {
+        "env": "DB_PASSWORD",
+        "kind": "database",
+        "mount": "database",
+        "role": "sandbox-readonly",
+        "field": "password"
+      },
+      {
+        "env": "BAO_TOKEN",
+        "kind": "token",
+        "token_role": "sandbox-job",
+        "ttl_seconds": 180,
+        "required": false
+      }
+    ]
+  }
+}
+```
+
+### OpenBao Policy & Token Role Requirements
+
+Grant the `sandbox-mcp` AppRole only the paths required by configured profiles:
+
+```hcl
+# Renew the service's own AppRole token before TTL expiry
+path "auth/token/renew-self" {
+  capabilities = ["update"]
+}
+
+# KV v2 secrets used by "kv" bindings
+path "secret/data/sandbox/*" {
+  capabilities = ["read"]
+}
+
+# Dynamic database roles used by "database" bindings
+path "database/creds/sandbox-readonly" {
+  capabilities = ["read"]
+}
+
+# Short-lived child token creation used by "token" bindings
+path "auth/token/create/sandbox-job" {
+  capabilities = ["create", "update"]
+}
+
+# Best-effort revocation on job completion or cancellation
+path "sys/leases/revoke" {
+  capabilities = ["update"]
+}
+
+path "auth/token/revoke-accessor" {
+  capabilities = ["update"]
+}
+```
+
+Example OpenBao token role bounded to short-lived, non-renewable child tokens:
+
+```sh
+bao write auth/token/roles/sandbox-job \
+  allowed_policies="sandbox-job-policy" \
+  orphan=true \
+  renewable=false \
+  token_explicit_max_ttl="600s"
+```
+
+### Security Model & Caveats
+
+- **No secret persistence**: Secret values are passed to the detached `exec-job` supervisor over an in-memory pipe and injected only into the `bwrap`/`podman` process environment (`--env KEY` by name for Podman; scrubbed `cmd.Env` for `bwrap`). Secret values are never written to `spec.json`, `meta.json`, `audit.jsonl`, command-line arguments, or MCP API responses.
+- **Lifecycle & revocation**: Secrets are fetched per job after request validation and before launch. Database lease IDs and child token accessors are tracked in memory by `sandbox-mcp` and revoked on terminal status or cancellation where policy allows. If `sandbox-mcp` crashes or restarts while detached jobs are running, OpenBao TTL expiry revokes the credentials automatically.
+- **Command visibility caveat**: Any command executed in a profile with `secret_bindings` can still read or print its own environment variables (for example via `env` or `printenv`), which would appear in job `stdout`/`stderr`. Attach `secret_bindings` only to dedicated profiles that require them, and keep OpenBao policies minimal and short-lived.

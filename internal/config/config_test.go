@@ -104,3 +104,148 @@ func TestConfigValidation(t *testing.T) {
 		}
 	})
 }
+
+func validOpenBaoConfig(tmp string) *Config {
+	cfg := validBaseConfig(tmp)
+	obDir := filepath.Join(tmp, "openbao")
+	cfg.OpenBao = &OpenBaoConfig{
+		Enabled:      true,
+		Address:      "https://openbao.internal:8200",
+		CACert:       filepath.Join(tmp, "etc", "openbao-ca.crt"),
+		RoleIDFile:   filepath.Join(obDir, "role_id"),
+		SecretIDFile: filepath.Join(obDir, "secret_id"),
+	}
+	return cfg
+}
+
+func TestOpenBaoConfigValidation(t *testing.T) {
+	tmp := t.TempDir()
+
+	t.Run("valid openbao defaults and bindings", func(t *testing.T) {
+		cfg := validOpenBaoConfig(tmp)
+		opt := false
+		cfg.Profiles["default"] = ProfileConfig{
+			Runtime: RuntimeHost,
+			SecretBindings: []SecretBinding{
+				{Env: "API_KEY", Kind: SecretKindKV, Path: "app/prod", Field: "api_key"},
+				{Env: "DB_USER", Kind: SecretKindDatabase, Role: "readonly", Field: "username"},
+				{Env: "DB_PASS", Kind: SecretKindDatabase, Role: "readonly", Field: "password"},
+				{Env: "BAO_TOKEN", Kind: SecretKindToken, TokenRole: "sandbox-job", TTLSeconds: 120, Required: &opt},
+			},
+		}
+		if err := cfg.ApplyDefaultsAndValidate(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.OpenBao.AppRoleMount != DefaultOpenBaoAppRoleMount {
+			t.Fatalf("expected default approle_mount, got %q", cfg.OpenBao.AppRoleMount)
+		}
+		if cfg.OpenBao.MaxLeaseSeconds != DefaultOpenBaoMaxLeaseSec {
+			t.Fatalf("expected default max_lease_seconds, got %d", cfg.OpenBao.MaxLeaseSeconds)
+		}
+		if cfg.OpenBao.DefaultTokenTTLSeconds != DefaultOpenBaoTokenTTLSec {
+			t.Fatalf("expected default_token_ttl_seconds=%d, got %d", DefaultOpenBaoTokenTTLSec, cfg.OpenBao.DefaultTokenTTLSeconds)
+		}
+		prof := cfg.Profiles["default"]
+		if prof.SecretBindings[0].Mount != DefaultOpenBaoKVMount {
+			t.Fatalf("expected default kv mount, got %q", prof.SecretBindings[0].Mount)
+		}
+		if prof.SecretBindings[1].Mount != DefaultOpenBaoDBMount {
+			t.Fatalf("expected default db mount, got %q", prof.SecretBindings[1].Mount)
+		}
+	})
+
+	t.Run("rejects non-https openbao address", func(t *testing.T) {
+		cfg := validOpenBaoConfig(tmp)
+		cfg.OpenBao.Address = "http://openbao.internal:8200"
+		if err := cfg.ApplyDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "https://") {
+			t.Fatalf("expected https error, got %v", err)
+		}
+	})
+
+	t.Run("rejects secret_bindings when openbao disabled", func(t *testing.T) {
+		cfg := validBaseConfig(tmp)
+		cfg.Profiles["default"] = ProfileConfig{
+			Runtime: RuntimeHost,
+			SecretBindings: []SecretBinding{
+				{Env: "API_KEY", Kind: SecretKindKV, Path: "app/prod", Field: "api_key"},
+			},
+		}
+		if err := cfg.ApplyDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "openbao is not enabled") {
+			t.Fatalf("expected openbao disabled error, got %v", err)
+		}
+	})
+
+	t.Run("rejects blocked env vars in secret_bindings", func(t *testing.T) {
+		for _, env := range []string{"PATH", "HOME", "TMPDIR", "LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV"} {
+			cfg := validOpenBaoConfig(tmp)
+			cfg.Profiles["default"] = ProfileConfig{
+				Runtime: RuntimeHost,
+				SecretBindings: []SecretBinding{
+					{Env: env, Kind: SecretKindKV, Path: "app/prod", Field: "k"},
+				},
+			}
+			if err := cfg.ApplyDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "not permitted") {
+				t.Fatalf("expected blocked env error for %q, got %v", env, err)
+			}
+		}
+	})
+
+	t.Run("rejects duplicate env vars in secret_bindings", func(t *testing.T) {
+		cfg := validOpenBaoConfig(tmp)
+		cfg.Profiles["default"] = ProfileConfig{
+			Runtime: RuntimeHost,
+			SecretBindings: []SecretBinding{
+				{Env: "DUP_KEY", Kind: SecretKindKV, Path: "app/a", Field: "k"},
+				{Env: "DUP_KEY", Kind: SecretKindKV, Path: "app/b", Field: "k"},
+			},
+		}
+		if err := cfg.ApplyDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "duplicate env") {
+			t.Fatalf("expected duplicate env error, got %v", err)
+		}
+	})
+
+	t.Run("rejects token ttl exceeding max_lease_seconds", func(t *testing.T) {
+		cfg := validOpenBaoConfig(tmp)
+		cfg.OpenBao.MaxLeaseSeconds = 120
+		cfg.Profiles["default"] = ProfileConfig{
+			Runtime: RuntimeHost,
+			SecretBindings: []SecretBinding{
+				{Env: "BAO_TOKEN", Kind: SecretKindToken, TokenRole: "job", TTLSeconds: 300},
+			},
+		}
+		if err := cfg.ApplyDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "exceeds openbao.max_lease_seconds") {
+			t.Fatalf("expected max_lease_seconds error, got %v", err)
+		}
+	})
+
+	t.Run("rejects ro bind path overlapping openbao credential files", func(t *testing.T) {
+		cfg := validOpenBaoConfig(tmp)
+		cfg.ROSystemPaths = []string{"/usr", filepath.Dir(cfg.OpenBao.SecretIDFile)}
+		if err := cfg.ApplyDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "openbao.") {
+			t.Fatalf("expected openbao credential overlap error, got %v", err)
+		}
+	})
+
+	t.Run("rejects invalid database field and mixed binding fields", func(t *testing.T) {
+		cfg := validOpenBaoConfig(tmp)
+		cfg.Profiles["default"] = ProfileConfig{
+			Runtime: RuntimeHost,
+			SecretBindings: []SecretBinding{
+				{Env: "DB_HOST", Kind: SecretKindDatabase, Role: "ro", Field: "host"},
+			},
+		}
+		if err := cfg.ApplyDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "database field") {
+			t.Fatalf("expected database field error, got %v", err)
+		}
+	})
+
+	t.Run("deploy config.example.json is valid", func(t *testing.T) {
+		cfg, err := Load(filepath.Join("..", "..", "deploy", "config.example.json"))
+		if err != nil {
+			t.Fatalf("Load(config.example.json): %v", err)
+		}
+		if cfg.OpenBao == nil || cfg.OpenBao.Enabled {
+			t.Fatalf("expected openbao section present and disabled by default, got %+v", cfg.OpenBao)
+		}
+	})
+}

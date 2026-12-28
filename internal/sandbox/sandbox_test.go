@@ -130,3 +130,101 @@ func TestPodmanBuilderNoPrivileged(t *testing.T) {
 		t.Fatalf("missing pinned image in args: %v", spec.Args)
 	}
 }
+
+func TestSecretEnvKeysNeverInArgsOrSpecEnv(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := &config.Config{
+		ListenAddr:     "127.0.0.1:8787",
+		TokenFile:      filepath.Join(tmp, "state", "token"),
+		StateDir:       filepath.Join(tmp, "state"),
+		WorkspacesDir:  filepath.Join(tmp, "workspaces"),
+		CacheDir:       filepath.Join(tmp, "cache"),
+		BwrapPath:      "/bin/true",
+		PodmanPath:     "/bin/true",
+		EnablePodman:   true,
+		DefaultProfile: "host",
+		OpenBao: &config.OpenBaoConfig{
+			Enabled:      true,
+			Address:      "https://openbao.internal:8200",
+			RoleIDFile:   filepath.Join(tmp, "openbao", "role_id"),
+			SecretIDFile: filepath.Join(tmp, "openbao", "secret_id"),
+		},
+		Profiles: map[string]config.ProfileConfig{
+			"host": {
+				Runtime: config.RuntimeHost,
+				SecretBindings: []config.SecretBinding{
+					{Env: "DB_PASS", Kind: config.SecretKindDatabase, Role: "ro", Field: "password"},
+				},
+			},
+			"ctr": {
+				Runtime: config.RuntimePodman,
+				Image:   "docker.io/library/ubuntu:24.04",
+				SecretBindings: []config.SecretBinding{
+					{Env: "DB_PASS", Kind: config.SecretKindDatabase, Role: "ro", Field: "password"},
+				},
+			},
+		},
+	}
+	if err := cfg.ApplyDefaultsAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Caller env cannot collide with profile secret_bindings.
+	if _, err := ValidateCommandRequest(CommandRequest{
+		Command: "echo hi",
+		Env:     map[string]string{"DB_PASS": "spoofed"},
+	}, cfg.Profiles["host"]); err == nil || !strings.Contains(err.Error(), "reserved by profile secret_bindings") {
+		t.Fatalf("expected collision error, got %v", err)
+	}
+
+	wsHost := &workspace.Metadata{
+		Name:    "ws1",
+		Profile: "host",
+		WorkDir: filepath.Join(cfg.WorkspacesDir, "ws1", "work"),
+		HomeDir: filepath.Join(cfg.WorkspacesDir, "ws1", "home"),
+		TmpDir:  filepath.Join(cfg.WorkspacesDir, "ws1", "tmp"),
+	}
+	bwrapSpec, err := BuildCommand(cfg, wsHost, cfg.Profiles["host"], CommandRequest{
+		Command:       "echo ok",
+		SecretEnvKeys: []string{"DB_PASS"},
+	})
+	if err != nil {
+		t.Fatalf("BuildCommand(bwrap): %v", err)
+	}
+	if slices.Contains(bwrapSpec.Args, "--clearenv") {
+		t.Fatal("bwrap must omit --clearenv when secrets are passed via scrubbed cmd.Env")
+	}
+	if slices.Contains(bwrapSpec.Args, "DB_PASS") {
+		t.Fatalf("bwrap args must not contain secret env key/value: %v", bwrapSpec.Args)
+	}
+	if len(bwrapSpec.Env) != 0 {
+		t.Fatalf("bwrap spec.Env must stay empty (secrets injected only in memory): %v", bwrapSpec.Env)
+	}
+
+	wsCtr := &workspace.Metadata{
+		Name:    "ws2",
+		Profile: "ctr",
+		WorkDir: filepath.Join(cfg.WorkspacesDir, "ws2", "work"),
+		HomeDir: filepath.Join(cfg.WorkspacesDir, "ws2", "home"),
+		TmpDir:  filepath.Join(cfg.WorkspacesDir, "ws2", "tmp"),
+	}
+	podmanSpec, err := BuildCommand(cfg, wsCtr, cfg.Profiles["ctr"], CommandRequest{
+		Command:       "echo ok",
+		SecretEnvKeys: []string{"DB_PASS"},
+	})
+	if err != nil {
+		t.Fatalf("BuildCommand(podman): %v", err)
+	}
+	foundNameOnly := false
+	for i := 0; i < len(podmanSpec.Args)-1; i++ {
+		if podmanSpec.Args[i] == "--env" && podmanSpec.Args[i+1] == "DB_PASS" {
+			foundNameOnly = true
+		}
+		if strings.HasPrefix(podmanSpec.Args[i], "DB_PASS=") {
+			t.Fatalf("podman args must not include secret value: %v", podmanSpec.Args)
+		}
+	}
+	if !foundNameOnly {
+		t.Fatalf("expected podman --env DB_PASS (name only), got %v", podmanSpec.Args)
+	}
+}

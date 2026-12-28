@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -17,7 +18,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/braccae/code-sandbox/internal/audit"
 	"github.com/braccae/code-sandbox/internal/config"
+	"github.com/braccae/code-sandbox/internal/openbao"
 	"github.com/braccae/code-sandbox/internal/sandbox"
 	"github.com/braccae/code-sandbox/internal/workspace"
 )
@@ -48,15 +51,33 @@ type GetRequest struct {
 	MaxBytes     int64
 }
 
+// SecretProvider resolves and revokes per-job ephemeral secrets (implemented by openbao.Client).
+type SecretProvider interface {
+	ResolveBindings(ctx context.Context, bindings []config.SecretBinding) (*openbao.ResolvedSecrets, error)
+	RevokeJobSecrets(ctx context.Context, leaseIDs, tokenAccessors []string) error
+}
+
+type trackedJobSecrets struct {
+	workspace      string
+	leaseIDs       []string
+	tokenAccessors []string
+}
+
 // Manager coordinates detached sandbox jobs, concurrency limits, idempotency, and recovery.
 type Manager struct {
-	cfg           *config.Config
-	wsMgr         *workspace.Manager
-	jobsDir       string
-	idemDir       string
-	supervisorBin string
-	supervisorArg []string // optional prefix args before "exec-job" (used in tests)
-	mu            sync.Mutex
+	cfg            *config.Config
+	wsMgr          *workspace.Manager
+	jobsDir        string
+	idemDir        string
+	supervisorBin  string
+	supervisorArg  []string // optional prefix args before "exec-job" (used in tests)
+	secrets        SecretProvider
+	auditor        *audit.Logger
+	trackedSecrets map[string]*trackedJobSecrets
+	stopCh         chan struct{}
+	closeOnce      sync.Once
+	wg             sync.WaitGroup
+	mu             sync.Mutex
 }
 
 // NewManager creates a job manager, prepares job state dirs, and reconciles any existing jobs.
@@ -78,19 +99,48 @@ func NewManagerWithSupervisor(cfg *config.Config, wsMgr *workspace.Manager, supe
 		}
 	}
 	m := &Manager{
-		cfg:           cfg,
-		wsMgr:         wsMgr,
-		jobsDir:       jobsDir,
-		idemDir:       idemDir,
-		supervisorBin: supervisorBin,
-		supervisorArg: supervisorPrefixArgs,
+		cfg:            cfg,
+		wsMgr:          wsMgr,
+		jobsDir:        jobsDir,
+		idemDir:        idemDir,
+		supervisorBin:  supervisorBin,
+		supervisorArg:  supervisorPrefixArgs,
+		trackedSecrets: make(map[string]*trackedJobSecrets),
+		stopCh:         make(chan struct{}),
 	}
 	m.ReconcileAll()
 	return m, nil
 }
 
+// SetSecretProvider attaches an optional ephemeral secret provider (e.g. OpenBao client).
+func (m *Manager) SetSecretProvider(sp SecretProvider) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.secrets = sp
+}
+
+// SetAuditor attaches an optional audit logger for non-secret lifecycle events such as lease revocation.
+func (m *Manager) SetAuditor(a *audit.Logger) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.auditor = a
+}
+
+// Close stops background lease-revocation watchers without terminating detached jobs.
+func (m *Manager) Close() {
+	m.closeOnce.Do(func() {
+		close(m.stopCh)
+	})
+	m.wg.Wait()
+}
+
 // StartJob validates the request, enforces concurrency and idempotency, and spawns a detached supervisor.
 func (m *Manager) StartJob(req StartRequest) (*JobMeta, bool, error) {
+	return m.StartJobContext(context.Background(), req)
+}
+
+// StartJobContext validates the request, resolves any profile secret bindings, and spawns a detached supervisor.
+func (m *Manager) StartJobContext(ctx context.Context, req StartRequest) (*JobMeta, bool, error) {
 	wsMeta, prof, err := m.wsMgr.Get(req.Workspace)
 	if err != nil {
 		return nil, false, err
@@ -104,47 +154,104 @@ func (m *Manager) StartJob(req StartRequest) (*JobMeta, bool, error) {
 		return nil, false, fmt.Errorf("timeout_seconds %d exceeds profile max_job_timeout_seconds %d", timeoutSec, prof.MaxJobTimeoutSeconds)
 	}
 
-	cmdSpec, err := sandbox.BuildCommand(m.cfg, wsMeta, prof, sandbox.CommandRequest{
+	baseCmdReq := sandbox.CommandRequest{
 		Command: req.Command,
 		Argv:    req.Argv,
 		Workdir: req.Workdir,
 		Env:     req.Env,
-	})
-	if err != nil {
+	}
+	if _, err := sandbox.ValidateCommandRequest(baseCmdReq, prof); err != nil {
 		return nil, false, err
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Idempotent start check.
+	// Compute idempotency path and do an early check before fetching any secrets.
 	var idemPath string
 	if key := strings.TrimSpace(req.IdempotencyKey); key != "" {
 		sum := sha256.Sum256([]byte(wsMeta.Name + "\x00" + key))
 		idemPath = filepath.Join(m.idemDir, hex.EncodeToString(sum[:])+".id")
-		if existingBytes, err := os.ReadFile(idemPath); err == nil {
-			existingID := strings.TrimSpace(string(existingBytes))
-			if existingMeta, err := m.loadAndReconcile(existingID); err == nil && existingMeta.Workspace == wsMeta.Name {
-				return existingMeta, true, nil
-			}
-		}
 	}
 
-	// Enforce global and per-workspace concurrency limits.
+	m.mu.Lock()
+	if existingMeta := m.lookupIdempotentLocked(idemPath, wsMeta.Name); existingMeta != nil {
+		m.mu.Unlock()
+		return existingMeta, true, nil
+	}
 	globalActive, wsActive := m.countActiveJobsLocked(wsMeta.Name)
 	if globalActive >= m.cfg.MaxConcurrentJobs {
+		m.mu.Unlock()
 		return nil, false, fmt.Errorf("global concurrency limit reached (%d active jobs)", globalActive)
 	}
 	if wsActive >= prof.MaxConcurrentJobs {
+		m.mu.Unlock()
+		return nil, false, fmt.Errorf("workspace %q concurrency limit reached (%d active jobs)", wsMeta.Name, wsActive)
+	}
+	sp := m.secrets
+	m.mu.Unlock()
+
+	// Resolve per-job ephemeral secrets after validation and before launch (never under m.mu).
+	var resolved *openbao.ResolvedSecrets
+	if len(prof.SecretBindings) > 0 {
+		if sp == nil {
+			return nil, false, fmt.Errorf("profile %q requires openbao secret bindings, but openbao is disabled", wsMeta.Profile)
+		}
+		resolved, err = sp.ResolveBindings(ctx, prof.SecretBindings)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(resolved.Env) > 0 {
+			keys := make([]string, 0, len(resolved.Env))
+			for k := range resolved.Env {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			baseCmdReq.SecretEnvKeys = keys
+		}
+	}
+
+	revokeResolved := func() {
+		if sp == nil || resolved == nil || (len(resolved.LeaseIDs) == 0 && len(resolved.TokenAccessors) == 0) {
+			return
+		}
+		revCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = sp.RevokeJobSecrets(revCtx, resolved.LeaseIDs, resolved.TokenAccessors)
+	}
+
+	cmdSpec, err := sandbox.BuildCommand(m.cfg, wsMeta, prof, baseCmdReq)
+	if err != nil {
+		revokeResolved()
+		return nil, false, err
+	}
+
+	m.mu.Lock()
+	// Re-check idempotency and concurrency limits after secret fetch.
+	if existingMeta := m.lookupIdempotentLocked(idemPath, wsMeta.Name); existingMeta != nil {
+		m.mu.Unlock()
+		revokeResolved()
+		return existingMeta, true, nil
+	}
+	globalActive, wsActive = m.countActiveJobsLocked(wsMeta.Name)
+	if globalActive >= m.cfg.MaxConcurrentJobs {
+		m.mu.Unlock()
+		revokeResolved()
+		return nil, false, fmt.Errorf("global concurrency limit reached (%d active jobs)", globalActive)
+	}
+	if wsActive >= prof.MaxConcurrentJobs {
+		m.mu.Unlock()
+		revokeResolved()
 		return nil, false, fmt.Errorf("workspace %q concurrency limit reached (%d active jobs)", wsMeta.Name, wsActive)
 	}
 
 	jobID, err := newJobID()
 	if err != nil {
+		m.mu.Unlock()
+		revokeResolved()
 		return nil, false, err
 	}
 	jobDir := filepath.Join(m.jobsDir, jobID)
 	if err := os.Mkdir(jobDir, 0o700); err != nil {
+		m.mu.Unlock()
+		revokeResolved()
 		return nil, false, fmt.Errorf("create job dir: %w", err)
 	}
 
@@ -177,18 +284,44 @@ func (m *Manager) StartJob(req StartRequest) (*JobMeta, bool, error) {
 	}
 
 	if err := writeJSONAtomic(filepath.Join(jobDir, "spec.json"), spec); err != nil {
+		m.mu.Unlock()
+		revokeResolved()
 		return nil, false, fmt.Errorf("write spec.json: %w", err)
 	}
 	if err := writeJSONAtomic(filepath.Join(jobDir, "meta.json"), meta); err != nil {
+		m.mu.Unlock()
+		revokeResolved()
 		return nil, false, fmt.Errorf("write meta.json: %w", err)
 	}
 
 	args := append(append([]string{}, m.supervisorArg...), "exec-job", "--job-dir", jobDir)
+	hasSecretEnv := resolved != nil && len(resolved.Env) > 0
+	var (
+		secretPipeR *os.File
+		secretPipeW *os.File
+		secretJSON  []byte
+	)
+	if hasSecretEnv {
+		secretJSON, err = json.Marshal(resolved.Env)
+		if err != nil {
+			m.mu.Unlock()
+			revokeResolved()
+			return nil, false, fmt.Errorf("encode secret env: %w", err)
+		}
+		secretPipeR, secretPipeW, err = os.Pipe()
+		if err != nil {
+			m.mu.Unlock()
+			revokeResolved()
+			return nil, false, fmt.Errorf("create secret env pipe: %w", err)
+		}
+		args = append(args, "--secret-env-stdin")
+	}
+
 	supCmd := exec.Command(m.supervisorBin, args...)
 	supCmd.Env = []string{
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 	}
-	supCmd.Stdin = nil
+	supCmd.Stdin = secretPipeR
 	supCmd.Stdout = nil
 	supCmd.Stderr = nil
 	supCmd.SysProcAttr = &syscall.SysProcAttr{
@@ -196,9 +329,28 @@ func (m *Manager) StartJob(req StartRequest) (*JobMeta, bool, error) {
 	}
 
 	if err := supCmd.Start(); err != nil {
+		if secretPipeR != nil {
+			_ = secretPipeR.Close()
+			_ = secretPipeW.Close()
+		}
+		clear(secretJSON)
+		m.mu.Unlock()
+		revokeResolved()
 		_ = failMeta(filepath.Join(jobDir, "meta.json"), meta, fmt.Errorf("spawn detached supervisor: %w", err))
 		return nil, false, fmt.Errorf("spawn detached supervisor: %w", err)
 	}
+	if secretPipeR != nil {
+		_ = secretPipeR.Close()
+		go func(w *os.File, payload []byte) {
+			_, _ = w.Write(payload)
+			clear(payload)
+			_ = w.Close()
+		}(secretPipeW, secretJSON)
+	}
+	if resolved != nil {
+		clear(resolved.Env)
+	}
+
 	pid := supCmd.Process.Pid
 	_ = os.WriteFile(filepath.Join(jobDir, "supervisor.pid"), []byte(strconv.Itoa(pid)+"\n"), 0o600)
 	// Release process handle; supervisor is detached and survives server restart.
@@ -208,8 +360,91 @@ func (m *Manager) StartJob(req StartRequest) (*JobMeta, bool, error) {
 		_ = os.WriteFile(idemPath, []byte(jobID+"\n"), 0o600)
 	}
 
+	if resolved != nil && (len(resolved.LeaseIDs) > 0 || len(resolved.TokenAccessors) > 0) {
+		m.trackedSecrets[jobID] = &trackedJobSecrets{
+			workspace:      wsMeta.Name,
+			leaseIDs:       resolved.LeaseIDs,
+			tokenAccessors: resolved.TokenAccessors,
+		}
+		m.startRevocationWatcherLocked(jobID)
+	}
+
+	m.mu.Unlock()
+
 	meta.SupervisorPID = pid
 	return meta, false, nil
+}
+
+func (m *Manager) lookupIdempotentLocked(idemPath, wsName string) *JobMeta {
+	if idemPath == "" {
+		return nil
+	}
+	existingBytes, err := os.ReadFile(idemPath)
+	if err != nil {
+		return nil
+	}
+	existingID := strings.TrimSpace(string(existingBytes))
+	if existingMeta, err := m.loadAndReconcile(existingID); err == nil && existingMeta.Workspace == wsName {
+		return existingMeta
+	}
+	return nil
+}
+
+func (m *Manager) startRevocationWatcherLocked(jobID string) {
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-m.stopCh:
+				return
+			case <-ticker.C:
+				meta, err := m.loadAndReconcile(jobID)
+				if err != nil || IsTerminal(meta.Status) {
+					m.revokeTrackedSecrets(jobID)
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (m *Manager) revokeTrackedSecrets(jobID string) {
+	m.mu.Lock()
+	tracked, ok := m.trackedSecrets[jobID]
+	if ok {
+		delete(m.trackedSecrets, jobID)
+	}
+	sp := m.secrets
+	auditor := m.auditor
+	m.mu.Unlock()
+
+	if !ok || tracked == nil || sp == nil {
+		return
+	}
+
+	revCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := sp.RevokeJobSecrets(revCtx, tracked.leaseIDs, tracked.tokenAccessors)
+	if auditor != nil {
+		ev := audit.Event{
+			Action:    "openbao_revoke",
+			Workspace: tracked.workspace,
+			JobID:     jobID,
+			Outcome:   "ok",
+			Details: map[string]any{
+				"leases": len(tracked.leaseIDs),
+				"tokens": len(tracked.tokenAccessors),
+			},
+		}
+		if err != nil {
+			ev.Outcome = "error"
+			ev.Error = err.Error()
+		}
+		auditor.Log(ev)
+	}
 }
 
 // GetJob returns job status and incremental output slices, optionally waiting up to cfg.MaxJobWaitSeconds (<=20s).
@@ -265,6 +500,10 @@ func (m *Manager) GetJob(ctx context.Context, req GetRequest) (*JobView, error) 
 		}
 	}
 
+	if IsTerminal(meta.Status) {
+		m.revokeTrackedSecrets(req.JobID)
+	}
+
 	jobDir := filepath.Join(m.jobsDir, req.JobID)
 	stdout, nextOut, totalOut, outMore, err := readLogSlice(filepath.Join(jobDir, "stdout.log"), req.StdoutOffset, maxBytes)
 	if err != nil {
@@ -318,6 +557,7 @@ func (m *Manager) CancelJob(wsName, jobID string) (*JobMeta, error) {
 		return nil, fmt.Errorf("job %q does not belong to workspace %q", jobID, wsName)
 	}
 	if IsTerminal(meta.Status) {
+		m.revokeTrackedSecrets(jobID)
 		return meta, nil
 	}
 
@@ -329,6 +569,7 @@ func (m *Manager) CancelJob(wsName, jobID string) (*JobMeta, error) {
 			time.Sleep(100 * time.Millisecond)
 			updated, err := m.loadAndReconcile(jobID)
 			if err == nil && IsTerminal(updated.Status) {
+				m.revokeTrackedSecrets(jobID)
 				return updated, nil
 			}
 		}
@@ -341,6 +582,7 @@ func (m *Manager) CancelJob(wsName, jobID string) (*JobMeta, error) {
 	meta.Error = "job canceled"
 	meta.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 	_ = writeJSONAtomic(filepath.Join(m.jobsDir, jobID, "meta.json"), meta)
+	m.revokeTrackedSecrets(jobID)
 	return meta, nil
 }
 

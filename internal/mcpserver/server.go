@@ -284,8 +284,8 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "run_command",
 		Description: "Start a detached, sandboxed async command job in a workspace. Poll status/output with job_get.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in RunCommandInput) (*mcp.CallToolResult, RunCommandOutput, error) {
-		meta, reused, err := s.jobMgr.StartJob(jobs.StartRequest{
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in RunCommandInput) (*mcp.CallToolResult, RunCommandOutput, error) {
+		meta, reused, err := s.jobMgr.StartJobContext(ctx, jobs.StartRequest{
 			Workspace:      in.Workspace,
 			Command:        in.Command,
 			Argv:           in.Argv,
