@@ -1,0 +1,164 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/braccae/code-sandbox/internal/audit"
+	"github.com/braccae/code-sandbox/internal/auth"
+	"github.com/braccae/code-sandbox/internal/config"
+	"github.com/braccae/code-sandbox/internal/jobs"
+	"github.com/braccae/code-sandbox/internal/workspace"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type bearerRoundTripper struct {
+	token string
+	base  http.RoundTripper
+}
+
+func (rt *bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Set("Authorization", "Bearer "+rt.token)
+	return rt.base.RoundTrip(clone)
+}
+
+func TestMCPServerAuthAndToolFlow(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(stateDir, "origin.token")
+	if err := os.WriteFile(tokenFile, []byte(tok+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		ListenAddr:     "127.0.0.1:8787",
+		TokenFile:      tokenFile,
+		StateDir:       stateDir,
+		WorkspacesDir:  filepath.Join(tmp, "workspaces"),
+		CacheDir:       filepath.Join(tmp, "cache"),
+		JSONResponse:   true,
+		DefaultProfile: "default",
+		Profiles: map[string]config.ProfileConfig{
+			"default": {Runtime: config.RuntimeHost},
+		},
+	}
+	if err := cfg.ApplyDefaultsAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	auditor, err := audit.NewLogger(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsMgr, err := workspace.NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobMgr, err := jobs.NewManager(cfg, wsMgr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(cfg, tok, wsMgr, jobMgr, auditor, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Unauthenticated POST /mcp must be rejected with 401.
+	resp, err := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", resp.StatusCode)
+	}
+
+	// 2. Authenticated MCP client connects via Streamable HTTP.
+	httpClient := &http.Client{
+		Transport: &bearerRoundTripper{token: tok, base: http.DefaultTransport},
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.1.0"}, nil)
+	ctx := context.Background()
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:   ts.URL + "/mcp",
+		HTTPClient: httpClient,
+	}, nil)
+	if err != nil {
+		t.Fatalf("MCP Connect: %v", err)
+	}
+	defer session.Close()
+
+	// 3. Verify all 10 required tools are registered with input schemas.
+	toolsRes, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	gotTools := make(map[string]bool)
+	for _, tool := range toolsRes.Tools {
+		gotTools[tool.Name] = true
+		if tool.InputSchema == nil {
+			t.Fatalf("tool %q missing InputSchema", tool.Name)
+		}
+	}
+	requiredTools := []string{
+		"workspace_create", "workspace_list",
+		"read_file", "write_file", "apply_patch", "search_files",
+		"run_command", "job_get", "job_cancel", "job_list",
+	}
+	for _, name := range requiredTools {
+		if !gotTools[name] {
+			t.Fatalf("missing required tool %q", name)
+		}
+	}
+
+	// 4. Exercise workspace + file tools over MCP.
+	callTool := func(name string, args map[string]any) *mcp.CallToolResult {
+		t.Helper()
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      name,
+			Arguments: args,
+		})
+		if err != nil {
+			t.Fatalf("CallTool(%s): %v", name, err)
+		}
+		if res.IsError {
+			t.Fatalf("CallTool(%s) returned tool error: %+v", name, res.Content)
+		}
+		return res
+	}
+
+	callTool("workspace_create", map[string]any{"name": "mcp-ws", "profile": "default"})
+	callTool("write_file", map[string]any{"workspace": "mcp-ws", "path": "hello.txt", "content": "hello sandbox\n"})
+	readRes := callTool("read_file", map[string]any{"workspace": "mcp-ws", "path": "hello.txt"})
+	rawJSON, _ := json.Marshal(readRes.StructuredContent)
+	if !strings.Contains(string(rawJSON), "hello sandbox") {
+		t.Fatalf("unexpected read_file structured content: %s", string(rawJSON))
+	}
+
+	// 5. Verify audit.jsonl recorded the operations.
+	auditData, err := os.ReadFile(filepath.Join(cfg.StateDir, "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("read audit.jsonl: %v", err)
+	}
+	for _, action := range []string{"workspace_create", "write_file", "read_file"} {
+		if !strings.Contains(string(auditData), `"action":"`+action+`"`) {
+			t.Fatalf("audit.jsonl missing %q:\n%s", action, string(auditData))
+		}
+	}
+}

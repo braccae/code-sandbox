@@ -1,0 +1,86 @@
+# Admin Workflow & Profile Management
+
+All administrative operations run as the `sandbox` user (or root only when installing systemd/config files). Models never invoke admin subcommands or modify `config.json`.
+
+## Admin CLI Subcommands
+
+### Generate Origin Bearer Token
+
+Generates a 256-bit cryptographically random base64url token and writes it with mode `0600`:
+
+```sh
+sudo -u sandbox /usr/local/bin/sandbox-mcp token-gen --out /var/lib/sandbox-mcp/state/origin-bearer.token
+```
+
+### Validate Configuration
+
+Verifies JSON schema (rejecting unknown fields), loopback bind address, non-overlapping directories, profile definitions, and token file permissions/length:
+
+```sh
+sudo -u sandbox /usr/local/bin/sandbox-mcp validate-config --config /etc/sandbox-mcp/config.json
+```
+
+### Export a Workspace
+
+Exports `<workspaces_dir>/<name>/work` into a `.tar.gz` archive using `os.Root` (symlinks are skipped):
+
+```sh
+sudo -u sandbox /usr/local/bin/sandbox-mcp workspace-export \
+  --config /etc/sandbox-mcp/config.json \
+  --workspace my-project \
+  --out /tmp/my-project.tar.gz
+```
+
+### Import into a Workspace
+
+Imports a `.tar.gz` archive into `<workspaces_dir>/<name>/work`, creating the workspace if it does not already exist. Path traversal entries (`..`, absolute paths) and non-regular entries (symlinks, hardlinks, device nodes) are rejected:
+
+```sh
+sudo -u sandbox /usr/local/bin/sandbox-mcp workspace-import \
+  --config /etc/sandbox-mcp/config.json \
+  --workspace my-project \
+  --profile default \
+  --in /tmp/my-project.tar.gz
+```
+
+## Profile Configuration
+
+Profiles are defined solely by the administrator in `config.json` under `profiles`:
+
+- `runtime`: `"host"` (default, Bubblewrap) or `"podman"` (optional opt-in rootless Podman).
+- `allowed_commands`: optional allowlist of command basenames (empty means any command inside the sandbox).
+- `path_env`: `PATH` exposed inside the sandbox.
+- `extra_ro_paths`: additional host read-only toolchain directories (must not overlap `state_dir` or `token_file`).
+- `shared_caches`: subset of top-level `shared_caches` keys (e.g. `["uv", "pnpm"]`) to mount RW.
+- `default_job_timeout_seconds`, `max_job_timeout_seconds`, `max_output_bytes`, `max_concurrent_jobs`.
+- `limits`: per-job `cpu_time_seconds`, `max_file_size_mb`, `max_open_files`, `max_processes`, and optional `memory_mb`.
+
+## Optional Opt-In Rootless Podman Profile
+
+Host-native Bubblewrap is the default for Python (`uv`), Node (`pnpm`), Go, and `git` workloads. Only enable rootless Podman when a workflow genuinely requires a separate base OS userland or fake-root package installation:
+
+1. Configure subuid/subgid mappings for the `sandbox` user (`/etc/subuid`, `/etc/subgid`) and pre-pull a single pinned base image as the `sandbox` user (`sudo -u sandbox podman pull docker.io/library/ubuntu:24.04`).
+2. Set `"enable_podman": true` in `config.json`.
+3. Add a profile with `"runtime": "podman"` and a pinned `"image"`:
+
+```json
+"ubuntu-rootless": {
+  "description": "Opt-in rootless Podman sandbox with pinned Ubuntu base image",
+  "runtime": "podman",
+  "image": "docker.io/library/ubuntu:24.04",
+  "shared_caches": ["uv", "pnpm"],
+  "default_job_timeout_seconds": 180,
+  "max_job_timeout_seconds": 600,
+  "max_output_bytes": 1048576,
+  "max_concurrent_jobs": 2,
+  "limits": {
+    "memory_mb": 2048,
+    "max_processes": 256
+  }
+}
+```
+
+Security invariants for Podman profiles:
+- Invoked strictly as rootless `sandbox` user (never rootful Podman, never `--privileged`, always `--cap-drop=ALL` and `--security-opt=no-new-privileges`).
+- Models cannot choose images or run `podman build`.
+- The Podman socket is never mounted into host-native `bwrap` jobs or containers.

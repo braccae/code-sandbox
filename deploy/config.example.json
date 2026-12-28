@@ -1,0 +1,83 @@
+{
+  "listen_addr": "127.0.0.1:8787",
+  "token_file": "/var/lib/sandbox-mcp/state/origin-bearer.token",
+  "state_dir": "/var/lib/sandbox-mcp/state",
+  "workspaces_dir": "/var/lib/sandbox-mcp/workspaces",
+  "cache_dir": "/var/cache/sandbox-mcp",
+  "bwrap_path": "/usr/bin/bwrap",
+  "podman_path": "/usr/bin/podman",
+  "enable_podman": false,
+  "json_response": true,
+  "max_concurrent_jobs": 8,
+  "max_read_bytes": 262144,
+  "max_write_bytes": 1048576,
+  "max_search_matches": 200,
+  "max_job_wait_seconds": 20,
+  "ro_system_paths": [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/opt"
+  ],
+  "ro_etc_files": [
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/nsswitch.conf",
+    "/etc/ssl",
+    "/etc/ca-certificates",
+    "/etc/pki",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+    "/etc/localtime"
+  ],
+  "shared_caches": {
+    "uv": {
+      "subdir": "uv",
+      "mount_path": "/cache/uv",
+      "env_var": "UV_CACHE_DIR"
+    },
+    "pnpm": {
+      "subdir": "pnpm",
+      "mount_path": "/cache/pnpm",
+      "env_var": "PNPM_STORE_DIR"
+    }
+  },
+  "default_profile": "default",
+  "profiles": {
+    "default": {
+      "description": "Host-native bubblewrap sandbox with baked Python (uv), Node (pnpm), and git toolchains",
+      "runtime": "host",
+      "path_env": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "shared_caches": ["uv", "pnpm"],
+      "default_job_timeout_seconds": 120,
+      "max_job_timeout_seconds": 600,
+      "max_output_bytes": 1048576,
+      "max_concurrent_jobs": 4,
+      "limits": {
+        "cpu_time_seconds": 300,
+        "max_file_size_mb": 256,
+        "max_open_files": 1024
+      }
+    },
+    "readonly-tools": {
+      "description": "Restricted host-native profile with explicit command allowlist",
+      "runtime": "host",
+      "allowed_commands": ["git", "rg", "ls", "cat", "head", "tail", "wc", "find"],
+      "path_env": "/usr/local/bin:/usr/bin:/bin",
+      "shared_caches": [],
+      "default_job_timeout_seconds": 60,
+      "max_job_timeout_seconds": 180,
+      "max_output_bytes": 524288,
+      "max_concurrent_jobs": 2,
+      "limits": {
+        "cpu_time_seconds": 60,
+        "max_file_size_mb": 64,
+        "max_open_files": 512
+      }
+    }
+  }
+}

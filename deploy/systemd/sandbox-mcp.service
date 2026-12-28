@@ -1,0 +1,37 @@
+[Unit]
+Description=Unprivileged Coding Sandbox MCP Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sandbox
+Group=sandbox
+ExecStart=/usr/local/bin/sandbox-mcp serve --config /etc/sandbox-mcp/config.json
+Restart=on-failure
+RestartSec=3
+
+# Keep detached exec-job supervisors alive across service restarts.
+KillMode=process
+
+# Hardening compatible with unprivileged bubblewrap (user/pid/mnt namespaces).
+# NOTE: NoNewPrivileges=yes is intentionally compatible with unprivileged userns bwrap,
+# whereas RestrictNamespaces=yes would block bwrap and must NOT be enabled.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/sandbox-mcp /var/cache/sandbox-mcp
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+UMask=0077
+
+# Ensure the service has a clean minimal environment.
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+[Install]
+WantedBy=multi-user.target
