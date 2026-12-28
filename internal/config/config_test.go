@@ -247,5 +247,116 @@ func TestOpenBaoConfigValidation(t *testing.T) {
 		if cfg.OpenBao == nil || cfg.OpenBao.Enabled {
 			t.Fatalf("expected openbao section present and disabled by default, got %+v", cfg.OpenBao)
 		}
+		if cfg.LSP == nil || cfg.LSP.Enabled {
+			t.Fatalf("expected lsp section present and disabled by default, got %+v", cfg.LSP)
+		}
+	})
+}
+
+func TestLSPConfigValidation(t *testing.T) {
+	tmp := t.TempDir()
+
+	t.Run("valid lsp defaults", func(t *testing.T) {
+		cfg := validBaseConfig(tmp)
+		cfg.LSP = &LSPConfig{Enabled: true}
+		if err := cfg.ApplyDefaultsAndValidate(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.LSP.IdleTimeoutSeconds != DefaultLSPIdleTimeoutSec {
+			t.Fatalf("expected idle_timeout_seconds=%d, got %d", DefaultLSPIdleTimeoutSec, cfg.LSP.IdleTimeoutSeconds)
+		}
+		if cfg.LSP.MaxSessions != DefaultLSPMaxSessions {
+			t.Fatalf("expected max_sessions=%d, got %d", DefaultLSPMaxSessions, cfg.LSP.MaxSessions)
+		}
+		if cfg.LSP.RequestTimeoutSeconds != DefaultLSPRequestTimeoutSec {
+			t.Fatalf("expected request_timeout_seconds=%d, got %d", DefaultLSPRequestTimeoutSec, cfg.LSP.RequestTimeoutSeconds)
+		}
+	})
+
+	t.Run("valid custom server and builtin override", func(t *testing.T) {
+		cfg := validBaseConfig(tmp)
+		cfg.LSP = &LSPConfig{
+			Enabled:               true,
+			IdleTimeoutSeconds:    120,
+			MaxSessions:           6,
+			RequestTimeoutSeconds: 10,
+			Servers: map[string]LSPServerConfig{
+				"python": {Command: []string{"pyright-langserver", "--stdio"}},
+				"bash":   {Disabled: true},
+				"go":     {Command: []string{"gopls"}, Extensions: []string{".go"}},
+			},
+		}
+		if err := cfg.ApplyDefaultsAndValidate(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("rejects negative or excessive limits", func(t *testing.T) {
+		cases := []struct {
+			name string
+			lsp  *LSPConfig
+		}{
+			{"neg idle", &LSPConfig{Enabled: true, IdleTimeoutSeconds: -1}},
+			{"too high idle", &LSPConfig{Enabled: true, IdleTimeoutSeconds: MaxLSPIdleTimeoutSec + 1}},
+			{"neg sessions", &LSPConfig{Enabled: true, MaxSessions: -1}},
+			{"too high sessions", &LSPConfig{Enabled: true, MaxSessions: MaxLSPMaxSessions + 1}},
+			{"neg req timeout", &LSPConfig{Enabled: true, RequestTimeoutSeconds: -1}},
+			{"too high req timeout", &LSPConfig{Enabled: true, RequestTimeoutSeconds: MaxLSPRequestTimeoutSec + 1}},
+		}
+		for _, tc := range cases {
+			cfg := validBaseConfig(tmp)
+			cfg.LSP = tc.lsp
+			if err := cfg.ApplyDefaultsAndValidate(); err == nil {
+				t.Fatalf("%s: expected error", tc.name)
+			}
+		}
+	})
+
+	t.Run("rejects custom server missing command or extensions", func(t *testing.T) {
+		cfg := validBaseConfig(tmp)
+		cfg.LSP = &LSPConfig{
+			Enabled: true,
+			Servers: map[string]LSPServerConfig{
+				"rust": {Extensions: []string{".rs"}},
+			},
+		}
+		if err := cfg.ApplyDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "command is required") {
+			t.Fatalf("expected command required error, got %v", err)
+		}
+
+		cfg2 := validBaseConfig(tmp)
+		cfg2.LSP = &LSPConfig{
+			Enabled: true,
+			Servers: map[string]LSPServerConfig{
+				"rust": {Command: []string{"rust-analyzer"}},
+			},
+		}
+		if err := cfg2.ApplyDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "extensions are required") {
+			t.Fatalf("expected extensions required error, got %v", err)
+		}
+	})
+
+	t.Run("rejects invalid extension and duplicate extension", func(t *testing.T) {
+		cfg := validBaseConfig(tmp)
+		cfg.LSP = &LSPConfig{
+			Enabled: true,
+			Servers: map[string]LSPServerConfig{
+				"rust": {Command: []string{"rust-analyzer"}, Extensions: []string{"rs"}},
+			},
+		}
+		if err := cfg.ApplyDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "invalid file extension") {
+			t.Fatalf("expected invalid extension error, got %v", err)
+		}
+
+		cfg2 := validBaseConfig(tmp)
+		cfg2.LSP = &LSPConfig{
+			Enabled: true,
+			Servers: map[string]LSPServerConfig{
+				"custompy": {Command: []string{"pylsp"}, Extensions: []string{".py"}},
+			},
+		}
+		if err := cfg2.ApplyDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "mapped to multiple") {
+			t.Fatalf("expected duplicate extension error, got %v", err)
+		}
 	})
 }

@@ -40,6 +40,15 @@ const (
 	DefaultOpenBaoMaxLeaseSec  = 600
 	DefaultOpenBaoTokenTTLSec  = 300
 	DefaultOpenBaoRenewSec     = 60
+
+	DefaultLSPIdleTimeoutSec    = 300
+	MaxLSPIdleTimeoutSec        = 3600
+	DefaultLSPMaxSessions       = 4
+	MaxLSPMaxSessions           = 64
+	DefaultLSPRequestTimeoutSec = 15
+	MaxLSPRequestTimeoutSec     = 30
+	DefaultLSPDiagWaitSec       = 3
+	MaxLSPDiagWaitSec           = 15
 )
 
 var (
@@ -91,6 +100,56 @@ type Config struct {
 	MaxJobWaitSeconds          int                       `json:"max_job_wait_seconds,omitempty"`
 	JSONResponse               bool                      `json:"json_response,omitempty"`
 	OpenBao                    *OpenBaoConfig            `json:"openbao,omitempty"`
+	LSP                        *LSPConfig                `json:"lsp,omitempty"`
+}
+
+// LSPConfig configures optional Language Server Protocol integration for host-runtime workspaces.
+// Disabled by default; when enabled, language servers run lazily inside bwrap with scrubbed env.
+type LSPConfig struct {
+	Enabled               bool                       `json:"enabled"`
+	IdleTimeoutSeconds    int                        `json:"idle_timeout_seconds,omitempty"`
+	MaxSessions           int                        `json:"max_sessions,omitempty"`
+	RequestTimeoutSeconds int                        `json:"request_timeout_seconds,omitempty"`
+	Servers               map[string]LSPServerConfig `json:"servers,omitempty"`
+}
+
+// LSPServerConfig defines or overrides a language server entry in the LSP registry.
+type LSPServerConfig struct {
+	Command    []string `json:"command,omitempty"`
+	Extensions []string `json:"extensions,omitempty"`
+	LanguageID string   `json:"language_id,omitempty"`
+	Disabled   bool     `json:"disabled,omitempty"`
+}
+
+// DefaultLSPServers returns the built-in language server registry.
+func DefaultLSPServers() map[string]LSPServerConfig {
+	return map[string]LSPServerConfig{
+		"python": {
+			Command:    []string{"basedpyright-langserver", "--stdio"},
+			Extensions: []string{".py", ".pyi"},
+			LanguageID: "python",
+		},
+		"typescript": {
+			Command:    []string{"typescript-language-server", "--stdio"},
+			Extensions: []string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"},
+			LanguageID: "typescript",
+		},
+		"bash": {
+			Command:    []string{"bash-language-server", "start"},
+			Extensions: []string{".sh", ".bash"},
+			LanguageID: "shellscript",
+		},
+		"yaml": {
+			Command:    []string{"yaml-language-server", "--stdio"},
+			Extensions: []string{".yml", ".yaml"},
+			LanguageID: "yaml",
+		},
+		"json": {
+			Command:    []string{"vscode-json-language-server", "--stdio"},
+			Extensions: []string{".json", ".jsonc"},
+			LanguageID: "json",
+		},
+	}
 }
 
 // OpenBaoConfig configures optional OpenBao-backed ephemeral secret injection.
@@ -291,6 +350,12 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 			protectedPath{name: "openbao.role_id_file", path: c.OpenBao.RoleIDFile},
 			protectedPath{name: "openbao.secret_id_file", path: c.OpenBao.SecretIDFile},
 		)
+	}
+
+	if c.LSP != nil {
+		if err := c.validateLSPConfig(); err != nil {
+			return fmt.Errorf("lsp: %w", err)
+		}
 	}
 
 	if c.BwrapPath == "" {
@@ -689,4 +754,99 @@ func validateROBindPath(p string, checkProtected func(clean string) error) error
 		return errors.New("cannot bind root '/' into sandbox")
 	}
 	return checkProtected(clean)
+}
+
+func (c *Config) validateLSPConfig() error {
+	l := c.LSP
+	if l.IdleTimeoutSeconds < 0 {
+		return errors.New("idle_timeout_seconds must not be negative")
+	}
+	if l.IdleTimeoutSeconds == 0 {
+		l.IdleTimeoutSeconds = DefaultLSPIdleTimeoutSec
+	}
+	if l.IdleTimeoutSeconds > MaxLSPIdleTimeoutSec {
+		return fmt.Errorf("idle_timeout_seconds %d exceeds maximum %d", l.IdleTimeoutSeconds, MaxLSPIdleTimeoutSec)
+	}
+
+	if l.MaxSessions < 0 {
+		return errors.New("max_sessions must not be negative")
+	}
+	if l.MaxSessions == 0 {
+		l.MaxSessions = DefaultLSPMaxSessions
+	}
+	if l.MaxSessions > MaxLSPMaxSessions {
+		return fmt.Errorf("max_sessions %d exceeds maximum %d", l.MaxSessions, MaxLSPMaxSessions)
+	}
+
+	if l.RequestTimeoutSeconds < 0 {
+		return errors.New("request_timeout_seconds must not be negative")
+	}
+	if l.RequestTimeoutSeconds == 0 {
+		l.RequestTimeoutSeconds = DefaultLSPRequestTimeoutSec
+	}
+	if l.RequestTimeoutSeconds > MaxLSPRequestTimeoutSec {
+		return fmt.Errorf("request_timeout_seconds %d exceeds maximum %d", l.RequestTimeoutSeconds, MaxLSPRequestTimeoutSec)
+	}
+
+	merged := DefaultLSPServers()
+	for lang, override := range l.Servers {
+		if !IsValidIdentifier(lang) || lang != strings.ToLower(lang) {
+			return fmt.Errorf("servers[%q]: invalid language key (must be lowercase identifier)", lang)
+		}
+		base, isBuiltin := merged[lang]
+		if override.Disabled {
+			delete(merged, lang)
+			continue
+		}
+		eff := base
+		if len(override.Command) > 0 {
+			eff.Command = override.Command
+		}
+		if len(override.Extensions) > 0 {
+			eff.Extensions = override.Extensions
+		}
+		if strings.TrimSpace(override.LanguageID) != "" {
+			eff.LanguageID = strings.TrimSpace(override.LanguageID)
+		}
+		if !isBuiltin && len(eff.Command) == 0 {
+			return fmt.Errorf("servers[%q]: command is required for custom language server", lang)
+		}
+		if !isBuiltin && len(eff.Extensions) == 0 {
+			return fmt.Errorf("servers[%q]: extensions are required for custom language server", lang)
+		}
+		if len(eff.Command) == 0 || strings.TrimSpace(eff.Command[0]) == "" {
+			return fmt.Errorf("servers[%q]: command[0] must not be empty", lang)
+		}
+		for _, arg := range eff.Command {
+			if strings.ContainsRune(arg, 0) {
+				return fmt.Errorf("servers[%q]: command argument contains null byte", lang)
+			}
+		}
+		normExts := make([]string, 0, len(eff.Extensions))
+		for _, ext := range eff.Extensions {
+			e := strings.ToLower(strings.TrimSpace(ext))
+			if len(e) < 2 || !strings.HasPrefix(e, ".") || strings.ContainsAny(e, "/\\ \t\r\n\x00") || e == ".." {
+				return fmt.Errorf("servers[%q]: invalid file extension %q", lang, ext)
+			}
+			normExts = append(normExts, e)
+		}
+		eff.Extensions = normExts
+		if eff.LanguageID == "" {
+			eff.LanguageID = lang
+		}
+		merged[lang] = eff
+	}
+
+	// Reject duplicate extension mappings across enabled servers.
+	extOwner := make(map[string]string)
+	for lang, srv := range merged {
+		for _, ext := range srv.Extensions {
+			if prev, dup := extOwner[ext]; dup && prev != lang {
+				return fmt.Errorf("extension %q mapped to multiple language servers (%q and %q)", ext, prev, lang)
+			}
+			extOwner[ext] = lang
+		}
+	}
+
+	return nil
 }

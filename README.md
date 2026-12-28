@@ -22,6 +22,7 @@ An unprivileged, host-native coding sandbox MCP server written in Go.
 - **Detached async job runner**: Cloudflare MCP Portal enforces a 60-second upstream timeout. `run_command` therefore launches a detached supervisor (`sandbox-mcp exec-job --job-dir ...`) in its own session (`Setsid: true`). Combined with `KillMode=process` in systemd, running jobs survive both HTTP request return and `sandbox-mcp` service restarts. `job_get` supports bounded long-polling (`wait_seconds <= 20`), incremental byte offsets, and per-stream output caps.
 - **Admin-controlled profiles**: Models select only from admin-configured profile names in `config.json` and cannot specify arbitrary container images, host paths, or privileged flags. Optional opt-in rootless Podman support is available when `enable_podman: true` is configured with a pinned image.
 - **Optional OpenBao ephemeral secrets**: Disabled by default (`openbao.enabled: false`). When enabled, `sandbox-mcp` authenticates to OpenBao over HTTPS using AppRole runtime files under `/var/lib/sandbox-mcp/openbao` (and optional CA bundle under `/etc/sandbox-mcp`, never baked into the image) and resolves admin-defined per-profile `secret_bindings` (`kv`, deduped dynamic `database` credentials, and short-lived child `token`s) at job start. Secret values are never stored in `spec.json`, `meta.json`, `audit.jsonl`, command lines, or API responses; they are passed only via process environment to `bwrap`/`podman`, and dynamic leases/tokens are revoked on job completion or cancellation (with TTL expiry as fallback). Note that a sandboxed command can still inspect or print its own environment variables; see [Admin Workflow](docs/admin-workflow.md) for policy and profile examples.
+- **Optional Language Server Protocol (LSP) tools**: Disabled by default (`lsp.enabled: false`). When enabled, `sandbox-mcp` exposes five read-only, stateless MCP tools (`lsp_diagnostics`, `lsp_hover`, `lsp_definition`, `lsp_references`, `lsp_symbols`) using 1-based line/character coordinates. One persistent language server is started lazily per `(workspace, language)` inside an unprivileged Bubblewrap sandbox with `rootUri: file:///workspace`, read-only system toolchains, private `/tmp` and `/home/sandbox`, scrubbed environment (`--clearenv`), and no service state or OpenBao secrets. Host-runtime workspaces only in v1; files are synced from disk via `os.Root`, and any outside-workspace URIs are rejected.
 - **Audit log**: Every tool call is recorded as append-only JSONL in `<state_dir>/audit.jsonl`.
 
 ## MCP Tools
@@ -38,6 +39,11 @@ An unprivileged, host-native coding sandbox MCP server written in Go.
 | `job_get` | Fetch job status and incremental `stdout`/`stderr` chunks (`wait_seconds <= 20`, `stdout_offset`, `stderr_offset`, `max_bytes`). |
 | `job_cancel` | Cleanly terminate a running job's process group (`SIGTERM` then `SIGKILL`). |
 | `job_list` | List recent jobs for a workspace. |
+| `lsp_diagnostics` | *(Optional, when `lsp.enabled: true`)* Sync a file from disk and return bounded diagnostics with `settled`/`pending` status (1-based coordinates). |
+| `lsp_hover` | *(Optional, when `lsp.enabled: true`)* Return markdown/plain-text hover text at a 1-based `(line, character)` position. |
+| `lsp_definition` | *(Optional, when `lsp.enabled: true`)* Resolve workspace-relative go-to-definition locations (1-based). |
+| `lsp_references` | *(Optional, when `lsp.enabled: true`)* Find workspace-relative symbol reference locations (1-based). |
+| `lsp_symbols` | *(Optional, when `lsp.enabled: true`)* Return bounded document symbols for a file or `workspace/symbol` matches when `query` is provided. |
 
 ## Build & Test
 
