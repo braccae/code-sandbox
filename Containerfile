@@ -56,7 +56,7 @@ RUN --mount=type=cache,target=/tmp/go/pkg/mod \
     go install "golang.org/x/tools/gopls@${GOPLS_VERSION}" && \
     go install "github.com/rhysd/actionlint/cmd/actionlint@${ACTIONLINT_VERSION}" && \
     go install "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}" && \
-    rm -rf /tmp/go /tmp/go-cache
+    rm -rf /tmp/go-cache
 
 # Node-based language servers, linters, formatters, and structural search.
 # ast-grep installs both `ast-grep` and `sg`; remove the `sg` shim so it never
