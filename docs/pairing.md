@@ -35,29 +35,20 @@ OpenBao AppRole files and MCP state. That is intentional for the owner's
 pair-programming account; protect the signing token and expose SSH only on the
 trusted network.
 
-## OpenBao SSH certificate and SSH config
+## SSH client with certssh agent
 
-Create a dedicated workstation key for pairing and sign it with the
-`homelab-user` SSH role for principal `sandbox`:
+The VM trusts the OpenBao SSH user CA, so the preferred setup is the
+**certssh agent** already used for the rest of the homelab: it obtains and
+presents OpenBao-signed SSH certificates directly. No `authorized_keys` entry,
+certificate file in `~/.ssh`, or manual `bao write` is needed.
 
-```sh
-ssh-keygen -t ed25519 -f ~/.ssh/code-sandbox -N ''
-# Use an OpenBao token that can update ssh-client-signer/sign/homelab-user.
-bao write -field=signed_key ssh-client-signer/sign/homelab-user \
-  public_key="$(cat ~/.ssh/code-sandbox.pub)" \
-  valid_principals=sandbox ttl=8h > ~/.ssh/code-sandbox-cert.pub
-```
-
-The role allows a maximum TTL of 8 hours, so re-sign the key when the
-certificate expires. Add to `~/.ssh/config` on the workstation (adjust the
-address if DHCP moves):
+Make sure certssh issues a certificate for principal `sandbox`. Add to
+`~/.ssh/config` (adjust the address if DHCP moves):
 
 ```sshconfig
 Host code-sandbox
     HostName 10.8.10.29
     User sandbox
-    IdentityFile ~/.ssh/code-sandbox
-    CertificateFile ~/.ssh/code-sandbox-cert.pub
 ```
 
 Confirm:
@@ -65,6 +56,27 @@ Confirm:
 ```sh
 ssh code-sandbox 'id; ls /var/lib/sandbox-mcp/workspaces'
 ```
+
+If certssh defaults the principal to your local username, configure its
+principal/role for this host as `sandbox` (or use a separate SSH alias/key with
+`valid_principals=sandbox`).
+
+### Manual OpenBao signing fallback
+
+If you are not using certssh agent, create a dedicated key and sign it with the
+`homelab-user` role for principal `sandbox`:
+
+```sh
+ssh-keygen -t ed25519 -f ~/.ssh/code-sandbox -N ''
+bao write -field=signed_key ssh-client-signer/sign/homelab-user \
+  public_key="$(cat ~/.ssh/code-sandbox.pub)" \
+  valid_principals=sandbox ttl=8h > ~/.ssh/code-sandbox-cert.pub
+```
+
+Then add `IdentityFile ~/.ssh/code-sandbox` and
+`CertificateFile ~/.ssh/code-sandbox-cert.pub` to the `code-sandbox` entry.
+Certificates from the role last at most 8 hours and need re-signing when they
+expire.
 
 ## Find a workspace
 
