@@ -4,6 +4,7 @@
   "state_dir": "/var/lib/sandbox-mcp/state",
   "workspaces_dir": "/var/lib/sandbox-mcp/workspaces",
   "cache_dir": "/var/cache/sandbox-mcp",
+  "shared_home_dir": "/var/lib/sandbox-mcp/home",
   "bwrap_path": "/usr/bin/bwrap",
   "podman_path": "/usr/bin/podman",
   "enable_podman": true,

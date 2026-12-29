@@ -92,8 +92,11 @@ Each workspace's editable project files live at:
 /var/lib/sandbox-mcp/workspaces/<workspace>/work
 ```
 
-The sibling `home/` and `tmp/` directories are the AI's private runtime state
-for that workspace; open `work/` in the editor.
+The sibling `home/` and `tmp/` directories are per-workspace runtime state.
+When `shared_home_dir` is configured (the image default is
+`/var/lib/sandbox-mcp/home`), jobs use the sandbox user's persistent home
+instead, so `gh`/git auth, Nix profiles, and caches are shared across
+workspaces. Open `work/` in the editor.
 
 ## VS Code
 

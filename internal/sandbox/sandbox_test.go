@@ -84,6 +84,53 @@ func TestSandboxBuildAndFailClosed(t *testing.T) {
 	}
 }
 
+func TestBwrapSharedHome(t *testing.T) {
+	tmp := t.TempDir()
+	sharedHome := filepath.Join(tmp, "shared-home")
+	if err := os.MkdirAll(sharedHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		ListenAddr:     "127.0.0.1:8787",
+		TokenFile:      filepath.Join(tmp, "state", "token"),
+		StateDir:       filepath.Join(tmp, "state"),
+		WorkspacesDir:  filepath.Join(tmp, "workspaces"),
+		CacheDir:       filepath.Join(tmp, "cache"),
+		SharedHomeDir:  sharedHome,
+		BwrapPath:      "/bin/true",
+		DefaultProfile: "default",
+		Profiles: map[string]config.ProfileConfig{
+			"default": {Runtime: config.RuntimeHost},
+		},
+	}
+	if err := cfg.ApplyDefaultsAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	ws := &workspace.Metadata{
+		Name:    "ws1",
+		Profile: "default",
+		WorkDir: filepath.Join(cfg.WorkspacesDir, "ws1", "work"),
+		HomeDir: filepath.Join(cfg.WorkspacesDir, "ws1", "home"),
+		TmpDir:  filepath.Join(cfg.WorkspacesDir, "ws1", "tmp"),
+	}
+	spec, err := BuildCommand(cfg, ws, cfg.Profiles["default"], CommandRequest{Command: "true"})
+	if err != nil {
+		t.Fatalf("BuildCommand: %v", err)
+	}
+	found := false
+	for i := 0; i+2 < len(spec.Args); i++ {
+		if spec.Args[i] == "--bind" && spec.Args[i+1] == sharedHome && spec.Args[i+2] == "/home/sandbox" {
+			found = true
+		}
+		if spec.Args[i] == "--bind" && spec.Args[i+1] == ws.HomeDir {
+			t.Fatalf("per-workspace home must not be bound when shared_home_dir is set: %v", spec.Args)
+		}
+	}
+	if !found {
+		t.Fatalf("expected shared home bind %q -> /home/sandbox, args=%v", sharedHome, spec.Args)
+	}
+}
+
 func TestBwrapSharedRWPath(t *testing.T) {
 	tmp := t.TempDir()
 	shared := filepath.Join(tmp, "nix")

@@ -13,7 +13,7 @@ An unprivileged, host-native coding sandbox MCP server written in Go.
 - **Host-native Bubblewrap isolation**: `run_command` executes inside `bwrap` as the `sandbox` user from an empty tmpfs root:
   - Read-only curated system/toolchain directories (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/opt`, plus optional admin-configured `extra_ro_paths`).
   - Read-only curated `/etc` files for TLS and DNS (`/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/ssl`, `/etc/ca-certificates`, `/etc/pki`, `/etc/ld.so.cache`, etc.).
-  - Read-write mounts limited to the target workspace (`/workspace`), its per-workspace runtime `HOME` (`/home/sandbox`) and `TMPDIR` (`/tmp`), and profile-enabled shared caches (`/cache/uv`, `/cache/pnpm`).
+  - Read-write mounts limited to the target workspace (`/workspace`), `HOME` (`/home/sandbox`), `TMPDIR` (`/tmp`), and profile-enabled shared caches (`/cache/uv`, `/cache/pnpm`). With `shared_home_dir` set, `/home/sandbox` is the sandbox user's persistent home (`gh`/git auth, Nix profiles, editor caches) shared across workspaces; otherwise each workspace gets a private runtime HOME.
   - Fresh `/proc` with `--unshare-pid`, `--unshare-ipc`, `--unshare-uts`, `--new-session`, `--die-with-parent`.
   - Host/VM network is inherited (no offline mode or egress proxy).
   - Parent environment is scrubbed (`--clearenv` + empty Go `exec.Cmd.Env`), and dangerous caller env overrides (`LD_*`, `PATH`, `HOME`, `BASH_ENV`, etc.) are blocked.
@@ -29,7 +29,7 @@ An unprivileged, host-native coding sandbox MCP server written in Go.
 
 | Tool | Description |
 | --- | --- |
-| `workspace_create` | Create a workspace (`name`, optional `profile`) with isolated `work/`, `home/`, and `tmp/` dirs. |
+| `workspace_create` | Create a workspace (`name`, optional `profile`) with isolated `work/`, `home/`, and `tmp/` dirs (`home/` is mounted as `/home/sandbox` only when `shared_home_dir` is unset). |
 | `workspace_list` | List existing workspaces and available admin-configured profiles. |
 | `read_file` | Read a bounded byte slice from a workspace-relative path (`offset`, `limit`). |
 | `write_file` | Atomically write a workspace-relative file (rejects symlinks and escapes). |
@@ -85,7 +85,7 @@ The image carries toolchains for agents and remote IDE sessions:
 - **Linters/formatters:** ruff, basedpyright, eslint, prettier, biome, shellcheck, yamllint, markdownlint-cli2, actionlint, staticcheck.
 - **Structural tools:** tree-sitter CLI and ast-grep (`ast-grep`; its `sg` shim is deliberately removed so it does not shadow shadow-utils `sg`).
 - **Toolchains:** Go 1.27, GitHub CLI (`gh`, inherited from `alma:dx`), and the existing uv/Python, Node/pnpm, and git toolchains.
-- **Nix:** `nix.mount` and `nix-daemon.socket` are enabled by default; `/nix` is a persistent bind mount from `/var/lib/nix`, shared read-write with sandbox jobs via `rw_system_paths`, with `/etc/nix` read-only. Nix profiles live in each workspace's HOME, while downloaded store paths are shared through the daemon.
+- **Nix:** `nix.mount` and `nix-daemon.socket` are enabled by default; `/nix` is a persistent bind mount from `/var/lib/nix`, shared read-write with sandbox jobs via `rw_system_paths`, with `/etc/nix` read-only. Nix profiles live in the job's HOME (the shared sandbox home when `shared_home_dir` is set), while downloaded store paths are shared through the daemon.
 
 Enable the MCP LSP tools in `/etc/sandbox-mcp/config.json` with `"lsp": {"enabled": true, ...}`. They are read-only semantic helpers alongside `run_command` for linters/formatters.
 

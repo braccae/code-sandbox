@@ -24,6 +24,29 @@ func validBaseConfig(tmp string) *Config {
 	}
 }
 
+func TestConfigSharedHomeDir(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := validBaseConfig(tmp)
+	cfg.SharedHomeDir = filepath.Join(tmp, "home")
+	if err := cfg.ApplyDefaultsAndValidate(); err != nil {
+		t.Fatalf("valid shared_home_dir rejected: %v", err)
+	}
+	if got := cfg.SandboxHomeFor("/workspace/home"); got != cfg.SharedHomeDir {
+		t.Fatalf("SandboxHomeFor = %q, want %q", got, cfg.SharedHomeDir)
+	}
+
+	cfg2 := validBaseConfig(tmp)
+	cfg2.SharedHomeDir = cfg2.StateDir
+	if err := cfg2.ApplyDefaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "shared_home_dir") {
+		t.Fatalf("expected shared_home_dir overlap error, got %v", err)
+	}
+
+	cfg3 := validBaseConfig(tmp)
+	if got := cfg3.SandboxHomeFor("/workspace/home"); got != "/workspace/home" {
+		t.Fatalf("without shared home, SandboxHomeFor = %q", got)
+	}
+}
+
 func TestConfigValidation(t *testing.T) {
 	tmp := t.TempDir()
 

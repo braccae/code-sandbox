@@ -43,7 +43,7 @@ func buildPodmanCommand(cfg *config.Config, ws *workspace.Metadata, prof config.
 		// every capability to the unprivileged sandbox user.
 		"--workdir", containerWorkdir,
 		"--volume", ws.WorkDir + ":/workspace:rw",
-		"--volume", ws.HomeDir + ":/home/sandbox:rw",
+		"--volume", cfg.SandboxHomeFor(ws.HomeDir) + ":/home/sandbox:rw",
 		"--volume", ws.TmpDir + ":/tmp:rw",
 	}
 

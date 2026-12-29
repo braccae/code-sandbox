@@ -85,6 +85,7 @@ type Config struct {
 	StateDir                   string                    `json:"state_dir"`
 	WorkspacesDir              string                    `json:"workspaces_dir"`
 	CacheDir                   string                    `json:"cache_dir"`
+	SharedHomeDir              string                    `json:"shared_home_dir,omitempty"`
 	BwrapPath                  string                    `json:"bwrap_path,omitempty"`
 	PodmanPath                 string                    `json:"podman_path,omitempty"`
 	EnablePodman               bool                      `json:"enable_podman,omitempty"`
@@ -320,6 +321,12 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 		*p = filepath.Clean(*p)
 	}
 	c.TokenFile = filepath.Clean(c.TokenFile)
+	if c.SharedHomeDir != "" {
+		if !filepath.IsAbs(c.SharedHomeDir) {
+			return fmt.Errorf("shared_home_dir %q must be an absolute path", c.SharedHomeDir)
+		}
+		c.SharedHomeDir = filepath.Clean(c.SharedHomeDir)
+	}
 
 	// Ensure state_dir and token_file cannot overlap with workspaces_dir or cache_dir.
 	if pathsOverlap(c.StateDir, c.WorkspacesDir) {
@@ -334,6 +341,16 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 	if pathsOverlap(c.TokenFile, c.WorkspacesDir) || pathsOverlap(c.TokenFile, c.CacheDir) {
 		return fmt.Errorf("token_file %q must not be inside workspaces_dir or cache_dir", c.TokenFile)
 	}
+	if c.SharedHomeDir != "" {
+		for name, p := range map[string]string{
+			"state_dir": c.StateDir, "token_file": c.TokenFile,
+			"workspaces_dir": c.WorkspacesDir, "cache_dir": c.CacheDir,
+		} {
+			if pathsOverlap(c.SharedHomeDir, p) {
+				return fmt.Errorf("shared_home_dir %q must not overlap %s %q", c.SharedHomeDir, name, p)
+			}
+		}
+	}
 
 	type protectedPath struct {
 		name string
@@ -342,6 +359,9 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 	protectedPaths := []protectedPath{
 		{name: "state_dir", path: c.StateDir},
 		{name: "token_file", path: c.TokenFile},
+	}
+	if c.SharedHomeDir != "" {
+		protectedPaths = append(protectedPaths, protectedPath{name: "shared_home_dir", path: c.SharedHomeDir})
 	}
 	if c.OpenBao != nil && c.OpenBao.Enabled {
 		if err := c.validateOpenBaoConfig(); err != nil {
@@ -765,6 +785,17 @@ func pathsOverlap(a, b string) bool {
 		return true
 	}
 	return false
+}
+
+// SandboxHomeFor returns the host HOME directory bound at /home/sandbox for
+// sandbox jobs. When shared_home_dir is configured, every workspace shares the
+// sandbox user's real home (gh/git/Nix profiles, tool auth); otherwise the
+// workspace-private runtime home is used.
+func (c *Config) SandboxHomeFor(workspaceHome string) string {
+	if c.SharedHomeDir != "" {
+		return c.SharedHomeDir
+	}
+	return workspaceHome
 }
 
 func validateROBindPath(p string, checkProtected func(clean string) error) error {

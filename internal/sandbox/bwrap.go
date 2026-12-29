@@ -191,10 +191,12 @@ func buildBwrapCommand(cfg *config.Config, ws *workspace.Metadata, prof config.P
 		args = append(args, "--bind", clean, clean)
 	}
 
-	// Bind per-workspace directories RW: workspace root, runtime HOME, runtime TMP.
+	// Bind directories RW: workspace root, HOME (the shared sandbox user home
+	// when configured, otherwise the workspace-private runtime HOME), and TMP.
+	homeDir := cfg.SandboxHomeFor(ws.HomeDir)
 	args = append(args,
 		"--bind", ws.WorkDir, "/workspace",
-		"--bind", ws.HomeDir, "/home/sandbox",
+		"--bind", homeDir, "/home/sandbox",
 		"--bind", ws.TmpDir, "/tmp",
 	)
 
