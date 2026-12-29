@@ -96,7 +96,10 @@ The sibling `home/` and `tmp/` directories are per-workspace runtime state.
 When `shared_home_dir` is configured (the image default is
 `/var/lib/sandbox-mcp/home`), jobs use the sandbox user's persistent home
 instead, so `gh`/git auth, Nix profiles, and caches are shared across
-workspaces. Open `work/` in the editor.
+workspaces. For convenience, `~/Projects` and `/var/home/sandbox/Projects`
+are symlinks to `/var/lib/sandbox-mcp/workspaces` (inside sandboxed jobs only
+the active workspace is mounted at `/workspace`, so that symlink is host-side
+only). Open `work/` in the editor.
 
 ## VS Code
 
