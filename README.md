@@ -35,7 +35,7 @@ An unprivileged, host-native coding sandbox MCP server written in Go.
 | `write_file` | Atomically write a workspace-relative file (rejects symlinks and escapes). |
 | `apply_patch` | Apply exact `edits` (`old_text`/`new_text`) or a `unified_diff` to a workspace file. |
 | `search_files` | Search literal or regex matches across workspace files (skips symlinks, `.git`, `node_modules`, and binaries). |
-| `run_command` | Start a detached async sandbox job (`command` or `argv`, optional `workdir`, `env`, `timeout_seconds`, `idempotency_key`). |
+| `run_command` | Start a detached async sandbox job (`command` or `argv`, optional `workdir`, `env` as `[{name,value}]`, `timeout_seconds`, `idempotency_key`). |
 | `job_get` | Fetch job status and incremental `stdout`/`stderr` chunks (`wait_seconds <= 20`, `stdout_offset`, `stderr_offset`, `max_bytes`). |
 | `job_cancel` | Cleanly terminate a running job's process group (`SIGTERM` then `SIGKILL`). |
 | `job_list` | List recent jobs for a workspace. |

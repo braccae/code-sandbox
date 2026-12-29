@@ -144,14 +144,100 @@ type SearchFilesInput struct {
 	MaxMatches    int    `json:"max_matches,omitempty" jsonschema:"Maximum matches to return (capped by server config)"`
 }
 
+// EnvVar is one environment entry for run_command. A list of name/value
+// objects is used instead of a map because Gemini's function-calling schema
+// parser rejects free-form objects with no "properties" entries.
+type EnvVar struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
 type RunCommandInput struct {
-	Workspace      string            `json:"workspace" jsonschema:"Target workspace name"`
-	Command        string            `json:"command,omitempty" jsonschema:"Shell command string executed via /bin/sh -c inside sandbox"`
-	Argv           []string          `json:"argv,omitempty" jsonschema:"Direct executable argv executed inside sandbox (alternative to command)"`
-	Workdir        string            `json:"workdir,omitempty" jsonschema:"Optional relative subdirectory inside workspace"`
-	Env            map[string]string `json:"env,omitempty" jsonschema:"Optional safe environment variables to pass to the command"`
-	TimeoutSeconds int               `json:"timeout_seconds,omitempty" jsonschema:"Job timeout in seconds (bounded by profile max_job_timeout_seconds)"`
-	IdempotencyKey string            `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key to prevent duplicate job starts on retry"`
+	Workspace      string   `json:"workspace" jsonschema:"Target workspace name"`
+	Command        string   `json:"command,omitempty" jsonschema:"Shell command string executed via /bin/sh -c inside sandbox"`
+	Argv           []string `json:"argv,omitempty" jsonschema:"Direct executable argv executed inside sandbox (alternative to command)"`
+	Workdir        string   `json:"workdir,omitempty" jsonschema:"Optional relative subdirectory inside workspace"`
+	Env            []EnvVar `json:"env,omitempty" jsonschema:"Optional safe environment variables to pass to the command"`
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty" jsonschema:"Job timeout in seconds (bounded by profile max_job_timeout_seconds)"`
+	IdempotencyKey string   `json:"idempotency_key,omitempty" jsonschema:"Optional idempotency key to prevent duplicate job starts on retry"`
+}
+
+// Gemini-compatible input schemas for tools whose reflected Go schema would use
+// nullable type arrays (["null","array"]) or a free-form map. Gemini drops such
+// tools, so the wire schema is pinned to plain JSON Schema types while the Go
+// handlers still decode into the typed structs above.
+func writeFileInputSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"workspace":   map[string]any{"type": "string", "description": "Target workspace name"},
+			"path":        map[string]any{"type": "string", "description": "Relative file path inside workspace"},
+			"content":     map[string]any{"type": "string", "description": "UTF-8 file content to write"},
+			"create_dirs": map[string]any{"type": "boolean", "description": "Create missing parent directories (default true)"},
+		},
+		"required":             []string{"workspace", "path", "content"},
+		"additionalProperties": false,
+	}
+}
+
+func applyPatchInputSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"workspace": map[string]any{"type": "string", "description": "Target workspace name"},
+			"path":      map[string]any{"type": "string", "description": "Relative file path inside workspace"},
+			"edits": map[string]any{
+				"type":        "array",
+				"description": "List of exact old_text -> new_text replacements",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"old_text":    map[string]any{"type": "string"},
+						"new_text":    map[string]any{"type": "string"},
+						"replace_all": map[string]any{"type": "boolean"},
+					},
+					"required":             []string{"old_text", "new_text"},
+					"additionalProperties": false,
+				},
+			},
+			"unified_diff": map[string]any{"type": "string", "description": "Standard unified diff to apply to the file (alternative to edits)"},
+		},
+		"required":             []string{"workspace", "path"},
+		"additionalProperties": false,
+	}
+}
+
+func runCommandInputSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"workspace": map[string]any{"type": "string", "description": "Target workspace name"},
+			"command":   map[string]any{"type": "string", "description": "Shell command string executed via /bin/sh -c inside sandbox"},
+			"argv": map[string]any{
+				"type":        "array",
+				"description": "Direct executable argv executed inside sandbox (alternative to command)",
+				"items":       map[string]any{"type": "string"},
+			},
+			"workdir": map[string]any{"type": "string", "description": "Optional relative subdirectory inside workspace"},
+			"env": map[string]any{
+				"type":        "array",
+				"description": "Optional safe environment variables as name/value objects",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"name":  map[string]any{"type": "string"},
+						"value": map[string]any{"type": "string"},
+					},
+					"required":             []string{"name", "value"},
+					"additionalProperties": false,
+				},
+			},
+			"timeout_seconds": map[string]any{"type": "integer", "description": "Job timeout in seconds (bounded by profile max_job_timeout_seconds)"},
+			"idempotency_key": map[string]any{"type": "string", "description": "Optional idempotency key to prevent duplicate job starts on retry"},
+		},
+		"required":             []string{"workspace"},
+		"additionalProperties": false,
+	}
 }
 
 type RunCommandOutput struct {
@@ -271,6 +357,7 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "write_file",
 		Description: "Write a file to a relative path inside a workspace (rejects path traversal and symlinks).",
+		InputSchema: writeFileInputSchema(),
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in WriteFileInput) (*mcp.CallToolResult, *workspace.WriteResult, error) {
 		createDirs := true
 		if in.CreateDirs != nil {
@@ -288,6 +375,7 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "apply_patch",
 		Description: "Apply targeted text edits or a unified diff to a workspace file.",
+		InputSchema: applyPatchInputSchema(),
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in ApplyPatchInput) (*mcp.CallToolResult, *workspace.PatchResult, error) {
 		res, err := s.wsMgr.ApplyPatch(in.Workspace, in.Path, in.Edits, in.UnifiedDiff)
 		if err != nil {
@@ -314,13 +402,18 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "run_command",
 		Description: "Start a detached, sandboxed async command job in a workspace. Poll status/output with job_get.",
+		InputSchema: runCommandInputSchema(),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in RunCommandInput) (*mcp.CallToolResult, RunCommandOutput, error) {
+		envMap := make(map[string]string, len(in.Env))
+		for _, kv := range in.Env {
+			envMap[kv.Name] = kv.Value
+		}
 		meta, reused, err := s.jobMgr.StartJobContext(ctx, jobs.StartRequest{
 			Workspace:      in.Workspace,
 			Command:        in.Command,
 			Argv:           in.Argv,
 			Workdir:        in.Workdir,
-			Env:            in.Env,
+			Env:            envMap,
 			TimeoutSeconds: in.TimeoutSeconds,
 			IdempotencyKey: in.IdempotencyKey,
 		})

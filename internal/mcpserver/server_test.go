@@ -117,6 +117,7 @@ func TestMCPServerAuthAndToolFlow(t *testing.T) {
 		if tool.InputSchema == nil {
 			t.Fatalf("tool %q missing InputSchema", tool.Name)
 		}
+		assertStringSchemaTypes(t, tool.Name, tool.InputSchema)
 	}
 	requiredTools := []string{
 		"workspace_create", "workspace_list",
@@ -152,9 +153,14 @@ func TestMCPServerAuthAndToolFlow(t *testing.T) {
 
 	callTool("workspace_create", map[string]any{"name": "mcp-ws", "profile": "default"})
 	callTool("write_file", map[string]any{"workspace": "mcp-ws", "path": "hello.txt", "content": "hello sandbox\n"})
+	callTool("apply_patch", map[string]any{
+		"workspace": "mcp-ws",
+		"path":      "hello.txt",
+		"edits":     []map[string]any{{"old_text": "hello", "new_text": "hi"}},
+	})
 	readRes := callTool("read_file", map[string]any{"workspace": "mcp-ws", "path": "hello.txt"})
 	rawJSON, _ := json.Marshal(readRes.StructuredContent)
-	if !strings.Contains(string(rawJSON), "hello sandbox") {
+	if !strings.Contains(string(rawJSON), "hi sandbox") {
 		t.Fatalf("unexpected read_file structured content: %s", string(rawJSON))
 	}
 
@@ -263,8 +269,43 @@ func TestMCPServerLSPToolsRegistrationAndAnnotations(t *testing.T) {
 		if tool.InputSchema == nil {
 			t.Fatalf("LSP tool %q missing InputSchema", name)
 		}
+		assertStringSchemaTypes(t, name, tool.InputSchema)
 		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
 			t.Fatalf("LSP tool %q must declare ReadOnlyHint=true, got %+v", name, tool.Annotations)
 		}
 	}
+}
+
+// assertStringSchemaTypes guards against nullable JSON Schema type arrays and
+// non-string type values. Gemini's function-calling schema validator drops any
+// tool whose inputSchema contains something like {"type":["null","array"]}.
+func assertStringSchemaTypes(t *testing.T, toolName string, schema any) {
+	t.Helper()
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatalf("marshal schema for %s: %v", toolName, err)
+	}
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		t.Fatalf("unmarshal schema for %s: %v", toolName, err)
+	}
+	var walk func(path string, v any)
+	walk = func(path string, v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			if typ, ok := x["type"]; ok {
+				if _, ok := typ.(string); !ok {
+					t.Errorf("tool %s schema %s has non-string type %#v", toolName, path, typ)
+				}
+			}
+			for k, child := range x {
+				walk(path+"."+k, child)
+			}
+		case []any:
+			for _, child := range x {
+				walk(path+"[]", child)
+			}
+		}
+	}
+	walk("$", root)
 }
